@@ -17,7 +17,7 @@
 
 <p align="center">
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?logo=rust&logoColor=white">
-  <img alt="Rust share" src="https://img.shields.io/badge/Rust-99.8%25%20of%20the%20code-dea584">
+  <img alt="Rust share" src="https://img.shields.io/badge/Rust-100%25%20of%20the%20code-dea584">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android-24b0fa">
 </p>
 
@@ -93,19 +93,6 @@ The Android app is a native Kotlin app.
 Both apps use the same version number. A release may only contain one of them when the other hasn't
 changed; the newest of each is always the one to get.
 
-## Build from source
-
-Requirements: [Rust](https://rustup.rs/) (stable) and, on Windows, Visual Studio Build Tools with the
-**Desktop development with C++** workload.
-
-```powershell
-git clone <this repository>
-cd Wulfify
-cargo build --release
-```
-
-The finished program is `target\release\Wulfify.exe`.
-
 ## Your data
 
 Your library, playlists, play history and settings are stored on your own devices. Nothing is sent
@@ -117,7 +104,6 @@ the Discord status on.
 | Language | Share of source | Files |
 |---|---|---|
 | Rust | 99.8 % (about 14,400 lines) | 25 |
-| TOML (Cargo.toml) | 0.2 % | 1 |
 
 ## Credits
 
