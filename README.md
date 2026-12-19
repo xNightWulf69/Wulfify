@@ -103,7 +103,7 @@ the Discord status on.
 
 | Language | Share of source | Files |
 |---|---|---|
-| Rust | 99.8 % (about 14,400 lines) | 25 |
+| Rust | 100 % (about 14,400 lines) | 25 |
 
 ## Credits
 
