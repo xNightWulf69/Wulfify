@@ -393,6 +393,16 @@ the gear menu at the top right of the lyrics page.
   target\, can be deleted at any time. (target\release\build\...\out only holds the exe icon and file
   details made while building; nothing runs from it.)
 
+### 0.6.8
+
+- Playlists can be reordered in the sidebar: drag one up or down (it swaps past the middle of the next
+  row, and the list scrolls near its edges), or right-click > Move up / Move down. The order is shared
+  with the phone in the Jellyfin shared preferences ("pl|order"; newest change wins, settings
+  pl_order_at). Playlists the other device doesn't know keep their place.
+- Discord: optional "Find on Spotify" button (Settings > App, on by default, settings discord_spotify).
+  It links to https://open.spotify.com/search/<title first-artist>. Discord only shows buttons to other
+  people, not on your own status. The setup text now names Discord's renamed Activity Sharing setting.
+
 ### 0.6.7
 
 - Settings fits any screen: the window is never taller or wider than Wulfify's window, and each tab's

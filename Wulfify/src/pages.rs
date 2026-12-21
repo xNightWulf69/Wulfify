@@ -123,6 +123,7 @@ impl WulfifyApp {
 
     pub(crate) fn discord_tick(&mut self) {
         let client = if self.discord_on { self.discord_client.trim().to_string() } else { String::new() };
+        let spotify = self.discord_spotify;
         let p = if self.discord_on && self.playing && self.remote_target.is_none() && !client.is_empty() {
             self.current.and_then(|i| self.library.tracks.get(i)).map(|t| {
                 let start = now_ms() - (self.position * 1000.0) as i64;
@@ -134,6 +135,7 @@ impl WulfifyApp {
                     start_ms: start,
                     end_ms: start + (dur.max(1.0) * 1000.0) as i64,
                     cover: t.cover_path.clone(),
+                    spotify,
                 }
             })
         } else if self.discord_on && !client.is_empty() && !self.playing && (!self.phone_discord || self.remote_target.is_some()) {
@@ -156,6 +158,7 @@ impl WulfifyApp {
                         start_ms: start,
                         end_ms: start + (d.duration.max(1.0) * 1000.0) as i64,
                         cover,
+                        spotify,
                     }
                 })
         } else { None };
@@ -167,6 +170,8 @@ impl WulfifyApp {
     pub(crate) fn integrations_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Discord").strong().family(bold_family()));
         ui.checkbox(&mut self.discord_on, "Show what I'm listening to on Discord");
+        ui.checkbox(&mut self.discord_spotify, "Add a \"Find on Spotify\" button")
+            .on_hover_text("Other people can click it to search Spotify for the song. Discord doesn't show buttons on your own status.");
         ui.horizontal_wrapped(|ui| {
             ui.label("Application ID");
             ui.add(egui::TextEdit::singleline(&mut self.discord_client).desired_width(200.0_f32.min(ui.available_width())).hint_text("e.g. 1234567890123456789"));
@@ -175,7 +180,7 @@ impl WulfifyApp {
             "Discord shows the name and icon of a Discord application. One-time setup: open discord.com/developers/applications, \
              press New Application, name it Wulfify (that name is shown as \"Listening to Wulfify\"), optionally upload the Wulfify icon \
              under App Icon, then copy the Application ID from General Information and paste it here. The Discord app must be running \
-             on this PC (and Settings > Activity Privacy > Share your detected activities must be on in Discord). Pausing clears the status. \
+             on this PC (and Settings > Activity Sharing > Share my activity must be on in Discord). Pausing clears the status. \
              Covers come from Deezer unless an ImgBB key is set below.",
         ).size(12.0).color(crate::theme::muted()));
         ui.horizontal_wrapped(|ui| {

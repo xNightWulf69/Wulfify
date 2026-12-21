@@ -497,7 +497,8 @@ pub struct RemotePlaylist {
 pub enum PlaylistMsg {
     Remote { server_id: String, playlists: Vec<RemotePlaylist> },
     Favorites { server_id: String, ids: Vec<String> },
-    Offsets { map: HashMap<String, f64> },
+    // Lyric offsets (and dc|phone), plus the shared playlist order ("pl|order": time, then one key per line).
+    Offsets { map: HashMap<String, f64>, order: Option<String> },
     Created { server_id: String, name: String, id: String },
     CreateFailed { name: String, err: String },
     Failed(String),
@@ -715,9 +716,10 @@ fn jf_offsets_doc(s: &mut Server) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-fn jf_offsets(s: &mut Server) -> Result<HashMap<String, f64>, String> {
+fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>), String> {
     let doc = jf_offsets_doc(s)?;
     let mut out = HashMap::new();
+    let order = doc.get("CustomPrefs").and_then(|m| m.get("pl|order")).and_then(|v| v.as_str()).map(|v| v.to_string());
     if let Some(m) = doc.get("CustomPrefs").and_then(|x| x.as_object()) {
         for (k, v) in m {
             // Lyric offsets, plus dc|phone: 1 while the phone sets its own Discord status.
@@ -725,7 +727,7 @@ fn jf_offsets(s: &mut Server) -> Result<HashMap<String, f64>, String> {
             if let Some(f) = v.as_str().and_then(|x| x.parse::<f64>().ok()) { out.insert(k.clone(), f); }
         }
     }
-    Ok(out)
+    Ok((out, order))
 }
 
 fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
@@ -770,10 +772,10 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
             }
-            if let Ok(map) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map }); }
+            if let Ok((map, order)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order }); }
         }
         PlaylistOp::PullOffsets => {
-            if let Ok(map) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map }); }
+            if let Ok((map, order)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order }); }
         }
         PlaylistOp::PushOffset { key, val } => { jf_set_offset(s, &key, val)?; }
         PlaylistOp::PushPref { key, val } => { jf_set_pref(s, &key, &val)?; }

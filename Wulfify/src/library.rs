@@ -217,6 +217,34 @@ impl Library {
         if self.liked.remove(path).is_none() { self.liked.insert(path.to_path_buf(), now_secs()); }
     }
 
+    // The key a playlist has in the order shared with the phone: its server id, or its name when local.
+    pub fn playlist_key(p: &Playlist) -> String {
+        if !p.remote_id.is_empty() { p.remote_id.clone() } else { format!("n:{}", p.name.to_lowercase()) }
+    }
+
+    pub fn move_playlist(&mut self, from: usize, to: usize) {
+        if from >= self.playlists.len() || to >= self.playlists.len() || from == to { return; }
+        let p = self.playlists.remove(from);
+        self.playlists.insert(to, p);
+    }
+
+    // Puts the playlists in the order another device saved. Playlists it doesn't know (only on this PC)
+    // keep their place; the others fill the remaining places in that order. Returns true if anything moved.
+    pub fn apply_playlist_order(&mut self, keys: &[String]) -> bool {
+        let pos: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+        let slots: Vec<usize> = (0..self.playlists.len())
+            .filter(|&i| pos.contains_key(Self::playlist_key(&self.playlists[i]).as_str()))
+            .collect();
+        let mut known: Vec<Playlist> = slots.iter().map(|&i| self.playlists[i].clone()).collect();
+        known.sort_by_key(|p| pos.get(Self::playlist_key(p).as_str()).copied().unwrap_or(usize::MAX));
+        let mut changed = false;
+        for (slot, p) in slots.into_iter().zip(known.into_iter()) {
+            if Self::playlist_key(&self.playlists[slot]) != Self::playlist_key(&p) { changed = true; }
+            self.playlists[slot] = p;
+        }
+        changed
+    }
+
     pub fn remove_track(&mut self, index: usize) {
         if index >= self.tracks.len() { return; }
         let path = self.tracks.remove(index).path;

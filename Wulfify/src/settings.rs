@@ -42,6 +42,8 @@ pub struct Settings {
     pub discord_client: String,
     // ImgBB API key for uploading your own covers for Discord (empty = Deezer covers)
     pub discord_imgbb: String,
+    // A "Find on Spotify" button on the Discord status.
+    pub discord_spotify: bool,
     // SteelSeries Sonar channel Wulfify plays into ("aux", "media", "game" or "chat")
     pub sonar_channel: String,
     // SteelSeries GG support: the speaker button switches Sonar's device instead of Wulfify's own output
@@ -50,6 +52,8 @@ pub struct Settings {
     pub output_device: String,
     // The queue drawer was open when Wulfify was closed
     pub show_queue: bool,
+    // When the playlist order was last changed (ms), on any device; the newest order wins.
+    pub pl_order_at: i64,
 }
 
 impl Default for Settings {
@@ -67,10 +71,12 @@ impl Default for Settings {
             discord: false,
             discord_client: String::new(),
             discord_imgbb: String::new(),
+            discord_spotify: true,
             sonar_channel: "aux".into(),
             sonar_enabled: true,
             output_device: String::new(),
             show_queue: false,
+            pl_order_at: 0,
         } }
 }
 

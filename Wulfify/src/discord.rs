@@ -26,6 +26,8 @@ pub struct Presence {
     pub end_ms: i64,
     // The cover file Wulfify shows for this song (uploaded once for Discord).
     pub cover: Option<std::path::PathBuf>,
+    // Adds a "Find on Spotify" button that searches Spotify for the song.
+    pub spotify: bool,
 }
 
 pub enum Cmd {
@@ -67,7 +69,7 @@ impl Discord {
             self.sent_at = Instant::now() - Duration::from_secs(60);
         }
         let changed = match (&self.last, &p) {
-            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.album != b.album || (a.start_ms - b.start_ms).abs() > 3000,
+            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.album != b.album || a.spotify != b.spotify || (a.start_ms - b.start_ms).abs() > 3000,
             (None, None) => false,
             _ => true,
         };
@@ -137,7 +139,7 @@ fn worker(rx: Receiver<Cmd>) {
                 assets["large_image"] = serde_json::Value::String(cover);
                 if !p.album.is_empty() { assets["large_text"] = serde_json::Value::String(limit(&p.album)); }
             }
-            serde_json::json!({
+            let mut act = serde_json::json!({
                 "type": 2,
                 // Shows the song title in the status line ("Listening to <song>").
                 "status_display_type": 2,
@@ -145,7 +147,13 @@ fn worker(rx: Receiver<Cmd>) {
                 "state": limit(if p.artist.is_empty() { "Unknown artist" } else { &p.artist }),
                 "timestamps": { "start": p.start_ms, "end": p.end_ms },
                 "assets": assets,
-            })
+            });
+            // Discord shows up to two buttons; this one opens a Spotify search for the song. (Discord
+            // doesn't show buttons on your own status, only to other people.)
+            if p.spotify {
+                act["buttons"] = serde_json::json!([{ "label": "Find on Spotify", "url": spotify_search_url(&p.title, &p.artist) }]);
+            }
+            act
         });
         let msg = serde_json::json!({
             "cmd": "SET_ACTIVITY",
@@ -259,4 +267,20 @@ fn deezer_cover(artist: &str, album: &str, title: &str) -> Option<String> {
         if let Some(c) = get(format!("artist:\"{artist1}\" album:\"{album}\""), true) { return Some(c); }
     }
     get(format!("artist:\"{artist1}\" track:\"{title}\""), false)
+}
+
+// A Spotify search for the song: its title and first artist (Spotify's own links open the app if it's
+// installed). Kept under Discord's 512-character button limit.
+pub fn spotify_search_url(title: &str, artist: &str) -> String {
+    let first = artist.split(|c| c == ',' || c == ';' || c == '&').next().unwrap_or("").trim();
+    let q = if first.is_empty() { title.trim().to_string() } else { format!("{} {}", title.trim(), first) };
+    let mut out = String::from("https://open.spotify.com/search/");
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+        if out.len() > 500 { break; }
+    }
+    out
 }

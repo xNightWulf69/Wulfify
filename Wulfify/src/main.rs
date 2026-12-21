@@ -284,6 +284,10 @@ struct WulfifyApp {
     sort_column: usize,
     sort_ascending: bool,
     show_queue: bool,
+    // Playlist order: when it last changed (shared with the phone), and the playlist being dragged in the
+    // sidebar (its index and how far the pointer has moved since the last swap).
+    pl_order_at: i64,
+    pl_drag: Option<usize>,
     show_lyrics: bool,
     lyrics_state: lyrics::State,
     lyrics_for: Option<std::path::PathBuf>,
@@ -440,6 +444,7 @@ struct WulfifyApp {
     discord_on: bool,
     discord_client: String,
     discord_imgbb: String,
+    discord_spotify: bool,
     discord: discord::Discord,
     // The phone sets its own Discord status (it says so through the server), so this PC doesn't show it.
     phone_discord: bool,
@@ -578,7 +583,7 @@ impl WulfifyApp {
             playing: false, search: String::new(), last_search: String::new(), volume: settings.volume, shuffle: settings.shuffle, repeat: settings.repeat, repeat_all: settings.repeat_all && !settings.repeat, last_played: settings::Resume::load().map(|r| PathBuf::from(r.path)),
             status: "Ready".into(), position: 0.0, duration: 0.0, active_playlist: None,
             playlist_name: String::new(), cover_cache: HashMap::new(), cover_seen: HashMap::new(), covers_trimmed: Instant::now(), last_frame_at: None,
-            column_widths: saved_column_widths, column_drag_origin: [0.0; 6], column_drag_start_x: [0.0; 6], rename_playlist: false, sort_column: 0, sort_ascending: true, show_queue: settings.show_queue,
+            column_widths: saved_column_widths, column_drag_origin: [0.0; 6], column_drag_start_x: [0.0; 6], rename_playlist: false, sort_column: 0, sort_ascending: true, show_queue: settings.show_queue, pl_order_at: settings.pl_order_at, pl_drag: None,
             show_lyrics: false, lyrics_state: lyrics::State::Idle, lyrics_for: None, lyrics_tx, lyrics_rx, lyrics_offset: 0.0, lyrics_font: settings.lyrics_font, last_lyric_idx: None, lyric_scroll: 0.0, lyric_manual_until: Instant::now(), lyric_from: 0.0, lyric_to: 0.0, lyric_glide_at: Instant::now(),
             queue: Vec::new(), shuffle_q: Vec::new(), context: Vec::new(), history: Vec::new(), played: HashSet::new(),
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(88172645463325252) | 1,
@@ -606,7 +611,7 @@ impl WulfifyApp {
             island_on: settings.island, island_over_fs: settings.island_over_fullscreen, flow_bg: settings.flow_bg, bg_image: settings.bg_image.clone(), banners: settings.banners.clone(),
             page: pages::Page::Home, page_key: String::new(), listen: None, stats_last: Instant::now(), plays_cache: None, plays_dirty_log: true,
             wrapped: pages::WrappedState::default(), health: pages::HealthState::default(),
-            discord_on: settings.discord, discord_client: settings.discord_client.clone(), discord_imgbb: settings.discord_imgbb.clone(), discord: discord::Discord::new(), phone_discord: false, dc_shared: (String::new(), String::new()),
+            discord_on: settings.discord, discord_client: settings.discord_client.clone(), discord_imgbb: settings.discord_imgbb.clone(), discord_spotify: settings.discord_spotify, discord: discord::Discord::new(), phone_discord: false, dc_shared: (String::new(), String::new()),
             sonar_channel: if settings.sonar_channel.is_empty() { "aux".into() } else { settings.sonar_channel.clone() },
             sonar_enabled: settings.sonar_enabled, output_device: settings.output_device.clone(), sonar: pages::SonarUi::default(), flow: None, island: island::IslandState::default(), song_fx: Default::default(),
             close_to_tray: settings.close_to_tray, quitting: false, in_tray: false, tray_offscreen_check: Instant::now(), restore_frames: 0, root_hwnd,
@@ -1556,10 +1561,12 @@ impl WulfifyApp {
             discord: self.discord_on,
             discord_client: self.discord_client.clone(),
             discord_imgbb: self.discord_imgbb.clone(),
+            discord_spotify: self.discord_spotify,
             sonar_channel: self.sonar_channel.clone(),
             sonar_enabled: self.sonar_enabled,
             output_device: self.output_device.clone(),
             show_queue: self.show_queue,
+            pl_order_at: self.pl_order_at,
         };
         if cur != self.saved && !ctx.input(|i| i.pointer.any_down()) { cur.save(); self.saved = cur; }
     }
@@ -2776,6 +2783,28 @@ impl WulfifyApp {
 
     // ----- Jellyfin playlists -----
 
+    // Moves a playlist in the sidebar, keeping the open one open.
+    fn move_playlist(&mut self, from: usize, to: usize) {
+        let n = self.library.playlists.len();
+        if from >= n || to >= n || from == to { return; }
+        self.library.move_playlist(from, to);
+        self.active_playlist = self.active_playlist.map(|a| {
+            if a == from { to }
+            else if from < to && a > from && a <= to { a - 1 }
+            else if from > to && a >= to && a < from { a + 1 }
+            else { a }
+        });
+    }
+
+    // Saves the new order and shares it with the phone (through the server), newest change wins.
+    fn playlist_order_changed(&mut self) {
+        self.library.save();
+        self.pl_order_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let mut v = self.pl_order_at.to_string();
+        for p in &self.library.playlists { v.push('\n'); v.push_str(&Library::playlist_key(p)); }
+        self.push_pl(server::PlaylistOp::PushPref { key: "pl|order".into(), val: v });
+    }
+
     fn push_pl(&mut self, op: server::PlaylistOp) {
         // While local changes are on their way to the server, a refreshed list must not overwrite them.
         if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. }) {
@@ -2888,7 +2917,21 @@ impl WulfifyApp {
                         self.library.save();
                     }
                 }
-                server::PlaylistMsg::Offsets { mut map } => {
+                server::PlaylistMsg::Offsets { mut map, order } => {
+                    // The phone (or another PC) changed the playlist order more recently than this PC.
+                    if let Some(o) = order {
+                        let mut lines = o.lines();
+                        let at = lines.next().and_then(|x| x.trim().parse::<i64>().ok()).unwrap_or(0);
+                        if at > self.pl_order_at && self.pl_drag.is_none() {
+                            let keys: Vec<String> = lines.map(|x| x.to_string()).filter(|x| !x.is_empty()).collect();
+                            let active = self.active_playlist.and_then(|i| self.library.playlists.get(i)).map(Library::playlist_key);
+                            if self.library.apply_playlist_order(&keys) {
+                                self.active_playlist = active.and_then(|k| self.library.playlists.iter().position(|p| Library::playlist_key(p) == k));
+                                self.library.save();
+                            }
+                            self.pl_order_at = at;
+                        }
+                    }
                     self.phone_discord = map.remove("dc|phone").map_or(false, |v| v > 0.5);
                     // Share this PC's Discord application ID and ImgBB key with the phone (only when changed).
                     let dc = (self.discord_client.trim().to_string(), self.discord_imgbb.trim().to_string());
@@ -4290,6 +4333,8 @@ impl eframe::App for WulfifyApp {
                 ).max(80.0);
                 let mut delete_playlist: Option<usize> = None;
                 let mut rename_pl: Option<usize> = None;
+                let mut move_pl: Option<(usize, usize)> = None;
+                let mut drag_done = false;
 
                 egui::ScrollArea::vertical()
                     .max_height(avail)
@@ -4301,12 +4346,33 @@ impl eframe::App for WulfifyApp {
                             let icon = self.library.playlists[i].icon.clone();
                             let selected = self.active_playlist == Some(i);
 
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 58.0),
-                                egui::Sense::click(),
-                            );
+                            // The row's id follows the playlist (not its place), so a drag carries on after
+                            // the playlist moves to another place.
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::hover());
+                            let row_id = egui::Id::new(("sidebar_pl", Library::playlist_key(&self.library.playlists[i])));
+                            let resp = ui.interact(rect, row_id, egui::Sense::click_and_drag());
+                            // Drag a playlist up or down to reorder it; it swaps with its neighbour once the
+                            // pointer is past the middle of that row.
+                            if resp.drag_started() { self.pl_drag = Some(i); }
+                            let dragging = self.pl_drag == Some(i) && resp.dragged();
+                            if dragging {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                if let Some(py) = ui.ctx().pointer_interact_pos().map(|p| p.y) {
+                                    let n = self.library.playlists.len();
+                                    if py < rect.top() - 4.0 && i > 0 && move_pl.is_none() { move_pl = Some((i, i - 1)); }
+                                    else if py > rect.bottom() + 4.0 && i + 1 < n && move_pl.is_none() { move_pl = Some((i, i + 1)); }
+                                    // Near the top or bottom of the list, scroll so it can reach further rows.
+                                    let clip = ui.clip_rect();
+                                    if py < clip.top() + 24.0 { ui.scroll_with_delta(egui::vec2(0.0, 6.0)); }
+                                    else if py > clip.bottom() - 24.0 { ui.scroll_with_delta(egui::vec2(0.0, -6.0)); }
+                                }
+                            }
+                            if self.pl_drag == Some(i) && resp.drag_stopped() { drag_done = true; }
 
-                            if selected {
+                            if dragging {
+                                ui.painter().rect_filled(rect, 12.0, crate::theme::row_selected());
+                                ui.painter().rect_stroke(rect.shrink(0.5), 12.0, egui::Stroke::new(1.0, crate::theme::accent()));
+                            } else if selected {
                                 ui.painter().rect_filled(
                                     rect,
                                     12.0,
@@ -4365,10 +4431,19 @@ impl eframe::App for WulfifyApp {
                             if resp.clicked() {
                                 self.active_playlist = Some(i);
                             }
+                            let n_pl = self.library.playlists.len();
                             resp.context_menu(|ui| {
                                 ui.set_min_width(190.0);
                                 if menu_item(ui, "edit", "Rename").clicked() {
                                     rename_pl = Some(i);
+                                    ui.close_menu();
+                                }
+                                if i > 0 && menu_item(ui, "up", "Move up").clicked() {
+                                    move_pl = Some((i, i - 1)); drag_done = true;
+                                    ui.close_menu();
+                                }
+                                if i + 1 < n_pl && menu_item(ui, "down", "Move down").clicked() {
+                                    move_pl = Some((i, i + 1)); drag_done = true;
                                     ui.close_menu();
                                 }
                                 if menu_item(ui, "trash", "Delete playlist").clicked() {
@@ -4379,6 +4454,14 @@ impl eframe::App for WulfifyApp {
                         }
                     });
 
+                if let Some((from, to)) = move_pl {
+                    self.move_playlist(from, to);
+                    if self.pl_drag == Some(from) { self.pl_drag = Some(to); }
+                }
+                // A drag ended (or Move up / down was used): save and share the order once.
+                if drag_done || (self.pl_drag.is_some() && !ctx.input(|i| i.pointer.any_down())) {
+                    if self.pl_drag.take().is_some() || drag_done { self.playlist_order_changed(); }
+                }
                 if let Some(i) = rename_pl {
                     self.active_playlist = Some(i);
                     self.rename_playlist = true;
@@ -5791,6 +5874,8 @@ fn paint_icon(p: &egui::Painter, m: egui::Pos2, kind: &str, c: egui::Color32) {
         "close" => { seg((-5.0, -5.0), (5.0, 5.0)); seg((-5.0, 5.0), (5.0, -5.0)); }
         "chevron_left" => { seg((3.0, -6.0), (-3.0, 0.0)); seg((-3.0, 0.0), (3.0, 6.0)); }
         "chevron_right" => { seg((-3.0, -6.0), (3.0, 0.0)); seg((3.0, 0.0), (-3.0, 6.0)); }
+        "up" => { seg((0.0, 7.0), (0.0, -7.0)); seg((-5.0, -2.0), (0.0, -7.0)); seg((0.0, -7.0), (5.0, -2.0)); }
+        "down" => { seg((0.0, -7.0), (0.0, 7.0)); seg((-5.0, 2.0), (0.0, 7.0)); seg((0.0, 7.0), (5.0, 2.0)); }
         "home" => {
             seg((-8.0, -1.0), (0.0, -8.0)); seg((0.0, -8.0), (8.0, -1.0));
             seg((-6.0, -2.5), (-6.0, 7.0)); seg((-6.0, 7.0), (6.0, 7.0)); seg((6.0, 7.0), (6.0, -2.5));
