@@ -16,8 +16,9 @@
 </p>
 
 <p align="center">
-  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?logo=rust&logoColor=white">
-  <img alt="Rust share" src="https://img.shields.io/badge/Rust-100%25%20of%20the%20code-dea584">
+  <img alt="Windows app: Rust" src="https://img.shields.io/badge/Windows%20app-Rust-dea584?logo=rust&logoColor=white">
+  <img alt="Android app: Kotlin" src="https://img.shields.io/badge/Android%20app-Kotlin-7f52ff?logo=kotlin&logoColor=white">
+  <img alt="Top language" src="https://img.shields.io/github/languages/top/xNightWulf69/Wulfify">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android-24b0fa">
 </p>
 
@@ -29,9 +30,11 @@ Wulfify looks and feels like the streaming apps you know, but everything it play
 your PC, or the library on your own Jellyfin or Navidrome server. Liked songs, playlists and where you
 stopped listening stay in sync between your PC and your phone.
 
-The Windows app is written in **Rust** with a native [egui](https://github.com/emilk/egui) interface.
-There is no web browser inside it (no Electron), so it starts fast and uses around 70 MB of memory.
-The Android app is a native Kotlin app.
+- **Wulfify for Windows** is written entirely in **Rust**, with a native [egui](https://github.com/emilk/egui)
+  interface drawn on the GPU. There is no web browser inside it (no Electron), so it's a single small
+  program that starts quickly.
+- **Wulfify for Android** is a native **Kotlin** app built with Jetpack Compose and Media3 (ExoPlayer).
+  The optional Discord status adds a small C++ bridge to Discord's own SDK.
 
 ## Wulfify for Windows
 
@@ -44,7 +47,7 @@ The Android app is a native Kotlin app.
 - Crossfade, skip silence and the same loudness for every song
 - Smarter shuffle, three repeat modes and a queue you can reorder
 - Previous puts the song you left at the top of the queue, so Next goes back to it
-- Output device picker; SteelSeries GG users can switch Sonar between earphones and speakers
+- Output device picker; SteelSeries GG users can switch the device behind a Sonar channel
 
 **Lyrics**
 - Synced, word-by-word lyrics found automatically and saved for offline use
@@ -60,27 +63,31 @@ The Android app is a native Kotlin app.
 - Library health finds duplicates (and suggests which copy to keep), songs with missing details and songs that won't play
 
 **Tools**
-- Search YouTube and YouTube Music and save clean audio files with cover art
+- Search YouTube and YouTube Music and save clean audio files with cover art (uses yt-dlp, downloaded for you the first time)
 - Tag editor for local and Jellyfin songs
 
 **Windows and Discord**
 - Media keys, the Windows media overlay and taskbar buttons
 - Close to the tray and keep listening
-- Discord "Listening to" status with the song, artist, cover and a progress bar
+- Discord status with the song, artist, cover and a progress bar
 
 **Make it yours**
 - 13 colours you can change, a flowing two-colour background or your own wallpaper with frosted glass panels
 - Right-click any playlist banner or Home tile to give it your own picture
 
-## Wulfify Mobile (Android)
+## Wulfify for Android
 
 - Your Jellyfin or Navidrome library on your phone, with the same likes, playlists and lyrics offsets as your PC
 - Control what's playing on your PC, or take playback over onto the phone
 - **Offline downloads**: songs up to 160 kbps are saved as the original file; bigger ones as a small 128 kbps Opus copy. Covers and lyrics are saved with them
 - Plays downloaded songs with no server, and skips songs that need one while you're offline
-- **Home screen widget**: cover, song, tap-to-seek progress bar, and shuffle / previous / play / next / repeat. Resizes from 2x1 to 5x2
+- Real crossfade between songs, the same as on the PC
+- Search in every playlist, album and artist
+- Volume works like Spotify: the slider is your phone's media volume
+- **Home screen widget**: cover, song, tap-to-seek progress bar, and shuffle / previous / play / next / repeat. Resizes from 2x1 to 5x2, with your own colours
+- **Discord status** through the Discord app on your phone, using the settings from your PC
 - Home, Your Wrapped and Library health, just like on your PC
-- Notification and lock screen controls
+- Notification, lock screen and Samsung Now Bar controls
 
 ## Install
 
@@ -93,23 +100,78 @@ The Android app is a native Kotlin app.
 Both apps use the same version number. A release may only contain one of them when the other hasn't
 changed; the newest of each is always the one to get.
 
+## Build from source
+
+The repository has one folder per app:
+
+| Folder | App | Language |
+|---|---|---|
+| `Wulfify` | Windows | Rust |
+| `Wulfify Android` | Android | Kotlin (plus an optional C++ bridge for Discord) |
+
+### Windows (`Wulfify`)
+
+You need:
+- [Rust](https://rustup.rs/) (stable)
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the
+  **Desktop development with C++** workload (Rust uses its linker on Windows)
+
+```powershell
+git clone https://github.com/xNightWulf69/Wulfify.git
+cd Wulfify\Wulfify
+cargo build --release
+```
+
+The finished program is `target\release\Wulfify.exe`. It's a single file: copy it anywhere and run it.
+The first release build takes a few minutes because of full link-time optimisation; later builds are faster.
+
+### Android (`Wulfify Android`)
+
+You need:
+- [Android Studio](https://developer.android.com/studio) (it includes the Android SDK and a suitable JDK)
+
+**With Android Studio:**
+1. **File > Open** and choose the `Wulfify Android` folder.
+2. Let it sync. The project uses the Gradle wrapper, so the right Gradle version (8.14.3) is downloaded
+   for you. If it asks, use **Settings > Build, Execution, Deployment > Build Tools > Gradle >
+   Distribution: Wrapper**.
+3. **Build > Build App Bundle(s) / APK(s) > Build APK(s)**, or press Run with your phone connected.
+
+**From the command line** (JDK 17 or newer on your PATH, and the Android SDK installed):
+
+```powershell
+cd "Wulfify\Wulfify Android"
+.\gradlew.bat assembleRelease
+```
+
+On macOS or Linux use `./gradlew assembleRelease`. The APK is
+`app/build/outputs/apk/release/app-release.apk`. Release builds are signed with the debug key so they
+install straight away; use your own signing key if you publish your own build.
+
+**Optional: Discord status on the phone.** This uses Discord's Social SDK, which isn't included in this
+repository: each developer downloads it from their own Discord developer account. Without it the app builds and works normally;
+the Discord setting just says the SDK is missing. To add it:
+1. On [discord.com/developers](https://discord.com/developers/applications), open (or create) your
+   application, turn on the **Discord Social SDK** and download the SDK for C++ (version 1.10 or newer)
+   from its **Downloads** page.
+2. Copy `discord_partner_sdk.aar` into `Wulfify Android/app/libs`.
+3. Build as above. Android Studio may offer to install the **NDK** and **CMake** the first time; accept.
+
 ## Your data
 
 Your library, playlists, play history and settings are stored on your own devices. Nothing is sent
-anywhere except to the servers you add yourself, the lyrics lookup, and Discord / ImgBB if you turn
-the Discord status on.
-
-## Language breakdown (Windows app)
-
-| Language | Share of source | Files |
-|---|---|---|
-| Rust | 100 % (about 14,400 lines) | 25 |
+anywhere except to the servers you add yourself, the lyrics lookup, and Discord / ImgBB / Deezer (for
+covers) if you turn the Discord status on.
 
 ## Credits
 
-Built with [egui / eframe](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio) and
+Windows: [egui / eframe](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio) and
 [Symphonia](https://github.com/pdeljanov/Symphonia), [lofty](https://github.com/Serial-ATA/lofty-rs),
 [ureq](https://github.com/algesten/ureq), [tungstenite](https://github.com/snapview/tungstenite-rs) and
 other great Rust crates.
+
+Android: [Jetpack Compose](https://developer.android.com/compose),
+[Media3 / ExoPlayer](https://developer.android.com/media/media3), [OkHttp](https://square.github.io/okhttp/)
+and [Coil](https://coil-kt.github.io/coil/).
 
 Made by **xNightWulf**.
