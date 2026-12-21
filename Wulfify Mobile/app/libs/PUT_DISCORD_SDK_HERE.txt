@@ -1,0 +1,9 @@
+Discord status from the phone needs Discord's Social SDK (version 1.10 or newer).
+
+1. Open discord.com/developers/applications and pick the application you made for Wulfify.
+2. Under Discord Social SDK, turn it on if asked, then open Downloads.
+3. Download the SDK for C++ and unzip it.
+4. Copy discord_partner_sdk.aar (the Android file in the download) into this folder (app/libs).
+5. Build as usual. Android Studio may ask to install the NDK and CMake the first time: let it.
+
+Without the file the app builds and works as before; Settings > Discord then says the SDK is missing.
