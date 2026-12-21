@@ -50,6 +50,9 @@ Java_com_wulfify_mobile_DiscordPresence_nativeSet(JNIEnv* env, jobject, jstring 
     act.SetType(static_cast<discordpp::ActivityTypes>(g_type));
     // 2 = show the song title (details) in the status line, as on the desktop app.
     act.SetStatusDisplayType(static_cast<discordpp::StatusDisplayTypes>(2));
+    // Without a name the SDK shows "Game". The status line shows the song title (details) where Discord
+    // supports it, otherwise "Listening to Wulfify".
+    act.SetName("Wulfify");
     act.SetDetails(t);
     act.SetState(a);
 
