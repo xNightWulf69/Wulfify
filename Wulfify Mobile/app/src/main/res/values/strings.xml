@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_name">Wulfify</string>
+    <string name="widget_description">What\'s playing, with play, skip, shuffle and repeat. Resize from 2x1 to 5x2.</string>
+</resources>
