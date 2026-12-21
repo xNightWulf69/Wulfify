@@ -38,12 +38,13 @@ Java_com_wulfify_mobile_DiscordPresence_nativeInit(JNIEnv*, jobject, jlong app) 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_wulfify_mobile_DiscordPresence_nativeSet(JNIEnv* env, jobject, jstring title, jstring artist, jstring album,
-                                                  jlong start_ms, jlong end_ms, jstring cover) {
+                                                  jlong start_ms, jlong end_ms, jstring cover, jstring button_url) {
     if (!g_client) return;
     std::string t = jstr(env, title);
     std::string a = jstr(env, artist);
     std::string al = jstr(env, album);
     std::string c = jstr(env, cover);
+    std::string bu = jstr(env, button_url);
 
     discordpp::Activity act;
     // 2 = Listening ("Listening to ..."), as on the desktop app.
@@ -69,6 +70,14 @@ Java_com_wulfify_mobile_DiscordPresence_nativeSet(JNIEnv* env, jobject, jstring 
     }
 
     int sent_type = g_type;
+    // "Find on Spotify": opens a Spotify search for the song (other people see it, not you).
+    if (!bu.empty()) {
+        discordpp::ActivityButton b;
+        b.SetLabel("Find on Spotify");
+        b.SetUrl(bu);
+        act.AddButton(b);
+    }
+
     g_client->UpdateRichPresence(act, [sent_type](discordpp::ClientResult r) {
         if (r.Successful()) {
             g_last = sent_type == 2 ? "Discord accepted the status (Listening)" : "Discord accepted the status (shown as Playing)";

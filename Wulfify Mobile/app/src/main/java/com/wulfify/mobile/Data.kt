@@ -75,6 +75,10 @@ data class Settings(
     val discord: Boolean = false,
     val discordAppId: String = "",
     val discordImgbb: String = "",
+    // A "Find on Spotify" button on the Discord status.
+    val discordSpotify: Boolean = true,
+    // When the playlist order last changed (ms) on any device; the newest order wins.
+    val plOrderAt: Long = 0L,
 )
 
 fun trackToJson(t: Track) = JSONObject().apply {
@@ -94,7 +98,7 @@ private fun settingsToJson(s: Settings) = JSONObject().apply {
     put("skipSilence", s.skipSilence); put("fade", s.fade); put("fadeSecs", s.fadeSecs.toDouble())
     put("normalize", s.normalize); put("noSplit", s.noSplit); put("volume", s.volume.toDouble())
     put("shuffle", s.shuffle); put("repeatOne", s.repeatOne); put("repeatAll", s.repeatAll); put("lyricsFont", s.lyricsFont.toDouble())
-    put("discord", s.discord); put("discordAppId", s.discordAppId); put("discordImgbb", s.discordImgbb)
+    put("discord", s.discord); put("discordAppId", s.discordAppId); put("discordImgbb", s.discordImgbb); put("plOrderAt", s.plOrderAt); put("discordSpotify", s.discordSpotify)
 }
 
 private fun settingsFromJson(o: JSONObject): Settings {
@@ -109,6 +113,8 @@ private fun settingsFromJson(o: JSONObject): Settings {
         discord = o.optBoolean("discord", d.discord),
         discordAppId = o.optString("discordAppId", d.discordAppId),
         discordImgbb = o.optString("discordImgbb", d.discordImgbb),
+        plOrderAt = o.optLong("plOrderAt", d.plOrderAt),
+        discordSpotify = o.optBoolean("discordSpotify", d.discordSpotify),
     )
 }
 
@@ -296,6 +302,46 @@ object Store {
         playlists = playlists.map { if (it.id == id) it.copy(name = name.trim()) else it }
         saveLater()
         PlaylistSync.push(PlaylistSync.Op.Rename(id, name.trim()))
+    }
+
+    // ---- playlist order (shared with the PC through the server: "pl|order" = time, then one key per line) ----
+    fun playlistKey(p: Playlist) = if (p.remoteId.isNotEmpty()) p.remoteId else "n:" + p.name.lowercase()
+
+    // True while a playlist is being dragged, so an order arriving from the PC doesn't move it mid-drag.
+    var reordering = false
+
+    fun movePlaylist(from: Int, to: Int) {
+        if (from !in playlists.indices || to !in playlists.indices || from == to) return
+        val l = playlists.toMutableList()
+        l.add(to, l.removeAt(from))
+        playlists = l
+    }
+
+    fun playlistOrderChanged() {
+        val at = System.currentTimeMillis()
+        updateSettings { it.copy(plOrderAt = at) }
+        saveLater()
+        val v = (listOf(at.toString()) + playlists.map { playlistKey(it) }).joinToString("\n")
+        val s = firstJellyfin() ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { JF.setSharedPref(s, "pl|order", v); JF.pingOthers(s, "offsets") }
+        }
+    }
+
+    // Puts the playlists in the order another device saved, if it is newer. Playlists that device doesn't
+    // know keep their place; the others fill the remaining places in that order.
+    fun applyPlaylistOrder(v: String) {
+        val lines = v.split('\n')
+        val at = lines.firstOrNull()?.trim()?.toLongOrNull() ?: return
+        if (at <= settings.plOrderAt || reordering) return
+        val pos = lines.drop(1).filter { it.isNotEmpty() }.withIndex().associate { it.value to it.index }
+        val slots = playlists.indices.filter { playlistKey(playlists[it]) in pos }
+        val known = slots.map { playlists[it] }.sortedBy { pos[playlistKey(it)] ?: Int.MAX_VALUE }
+        val l = playlists.toMutableList()
+        slots.forEachIndexed { n, slot -> l[slot] = known[n] }
+        if (l != playlists) playlists = l
+        updateSettings { it.copy(plOrderAt = at) }
+        saveLater()
     }
 
     fun deletePlaylist(id: String) {

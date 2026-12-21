@@ -597,6 +597,7 @@ object PlaylistSync {
     // its own status, so the PC stops showing the phone's song for it.
     fun syncDiscord(s: Server) {
         val prefs = runCatching { JF.sharedPrefs(s) }.getOrNull() ?: return
+        prefs.optString("pl|order").takeIf { it.isNotEmpty() }?.let { o -> Store.scope.launch { Store.applyPlaylistOrder(o) } }
         val pcId = prefs.optString("dc|client").trim()
         val pcKey = prefs.optString("dc|imgbb").trim()
         Store.scope.launch {

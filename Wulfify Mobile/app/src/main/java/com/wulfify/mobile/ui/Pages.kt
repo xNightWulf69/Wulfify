@@ -1,6 +1,14 @@
 package com.wulfify.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DragHandle
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.ui.draw.zIndex
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -191,12 +199,20 @@ fun EmptyNote(text: String) {
 // ---- Playlists ----
 @Composable
 fun PlaylistsPage() {
+    // Reorder mode: each playlist gets a handle on the right; drag it up or down.
+    var reorder by rememberSaveable { mutableStateOf(false) }
+    var dragId by remember { mutableStateOf<String?>(null) }
+    var dragDy by remember { mutableStateOf(0f) }
+    val rowPx = with(LocalDensity.current) { 72.dp.toPx() }
     Column(Modifier.fillMaxSize()) {
         TopBar("Playlists")
         LazyColumn(contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Pill("New playlist", Icons.Rounded.Add, primary = true) { Nav.newPlaylist = true }
+                    if (Store.playlists.size > 1) {
+                        Pill(if (reorder) "Done" else "Reorder", if (reorder) Icons.Rounded.Check else Icons.Rounded.SwapVert, primary = false) { reorder = !reorder }
+                    }
                 }
             }
             item {
@@ -205,8 +221,37 @@ fun PlaylistsPage() {
             item { DownloadedRow() }
             items(Store.playlists, key = { it.id }) { p ->
                 val first = p.keys.firstNotNullOfOrNull { Engine.lookup(it) }
-                PlaylistRow(p.name, "${p.keys.size} songs" + if (p.remoteId.isNotEmpty()) " \u00b7 on Jellyfin" else "", com.wulfify.mobile.Media.cover(first, 200), false) {
-                    Nav.detail = Detail.Playlist(p.id)
+                val dragging = dragId == p.id
+                val handle: (@Composable () -> Unit)? = if (!reorder) null else {
+                    {
+                        Icon(
+                            Icons.Rounded.DragHandle, "Drag to reorder", tint = MUTED,
+                            modifier = Modifier.size(44.dp).padding(10.dp).pointerInput(p.id) {
+                                detectDragGestures(
+                                    onDragStart = { dragId = p.id; dragDy = 0f; Store.reordering = true },
+                                    onDragEnd = { dragId = null; dragDy = 0f; Store.reordering = false; Store.playlistOrderChanged() },
+                                    onDragCancel = { dragId = null; dragDy = 0f; Store.reordering = false; Store.playlistOrderChanged() },
+                                ) { change, amount ->
+                                    change.consume()
+                                    dragDy += amount.y
+                                    val i = Store.playlists.indexOfFirst { it.id == p.id }
+                                    // Swap with the neighbour once the row has moved past half of it.
+                                    if (dragDy > rowPx / 2 && i in 0 until Store.playlists.size - 1) { Store.movePlaylist(i, i + 1); dragDy -= rowPx }
+                                    else if (dragDy < -rowPx / 2 && i > 0) { Store.movePlaylist(i, i - 1); dragDy += rowPx }
+                                }
+                            },
+                        )
+                    }
+                }
+                Box(
+                    Modifier
+                        .then(if (dragging) Modifier.zIndex(1f) else Modifier.animateItem())
+                        .graphicsLayer { translationY = if (dragging) dragDy else 0f }
+                        .background(if (dragging) ART_BG else Color.Transparent, RoundedCornerShape(12.dp))
+                ) {
+                    PlaylistRow(p.name, "${p.keys.size} songs" + if (p.remoteId.isNotEmpty()) " \u00b7 on Jellyfin" else "", com.wulfify.mobile.Media.cover(first, 200), false, handle) {
+                        if (!reorder) Nav.detail = Detail.Playlist(p.id)
+                    }
                 }
             }
         }
@@ -228,15 +273,16 @@ private fun DownloadedRow() {
 }
 
 @Composable
-private fun PlaylistRow(name: String, sub: String, art: Any?, liked: Boolean, onClick: () -> Unit) {
+private fun PlaylistRow(name: String, sub: String, art: Any?, liked: Boolean, trailing: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (liked) Box(Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(ART_BG), contentAlignment = Alignment.Center) { Heart(true, 30.dp) }
         else Cover(art, Modifier.size(56.dp), RoundedCornerShape(10.dp))
         Spacer(Modifier.width(14.dp))
-        Column {
+        Column(Modifier.weight(1f)) {
             Text(name, color = TEXT, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Muted(sub)
         }
+        trailing?.invoke()
     }
 }
 

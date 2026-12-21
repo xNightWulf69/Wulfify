@@ -446,6 +446,11 @@ private fun DiscordTab() {
         "Uses the Discord app on this phone (it must be installed and signed in). Pausing clears the status.",
         s.discord,
     ) { v -> Store.updateSettings { it.copy(discord = v) } }
+    SwitchRow(
+        "Add a \"Find on Spotify\" button",
+        "Other people can tap it to search Spotify for the song. Discord doesn't show buttons on your own status.",
+        s.discordSpotify,
+    ) { v -> Store.updateSettings { it.copy(discordSpotify = v) } }
     val m = Modifier.fillMaxWidth().padding(vertical = 4.dp)
     OutlinedTextField(
         s.discordAppId, { v -> Store.updateSettings { it.copy(discordAppId = v.filter { c -> c.isDigit() }) } }, m, singleLine = true,

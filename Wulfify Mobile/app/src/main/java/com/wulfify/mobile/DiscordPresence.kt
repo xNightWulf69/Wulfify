@@ -35,7 +35,7 @@ object DiscordPresence {
     val available: Boolean by lazy { runCatching { System.loadLibrary("wulfify_discord") }.isSuccess }
 
     private external fun nativeInit(appId: Long)
-    private external fun nativeSet(title: String, artist: String, album: String, startMs: Long, endMs: Long, cover: String)
+    private external fun nativeSet(title: String, artist: String, album: String, startMs: Long, endMs: Long, cover: String, buttonUrl: String)
     private external fun nativeClear()
     private external fun nativeTick()
     private external fun nativeLast(): String
@@ -93,7 +93,7 @@ object DiscordPresence {
         }
     }
 
-    private data class Want(val title: String, val artist: String, val album: String, val start: Long, val end: Long, val cover: String?)
+    private data class Want(val title: String, val artist: String, val album: String, val start: Long, val end: Long, val cover: String?, val button: String)
 
     private var last: Want? = null
     private var shown = false
@@ -131,17 +131,32 @@ object DiscordPresence {
         val start = now - (Engine.posShown * 1000).toLong()
         val dur = if (Engine.duration > 0) Engine.duration else t.dur
         val cover = coverFor(t)
-        val w = Want(t.title, t.artist, t.album, start, start + (dur.coerceAtLeast(1.0) * 1000).toLong(), cover)
+        val button = if (Store.settings.discordSpotify) spotifySearch(t.title, t.artist) else ""
+        val w = Want(t.title, t.artist, t.album, start, start + (dur.coerceAtLeast(1.0) * 1000).toLong(), cover, button)
         val l = last
         val changed = l == null || !shown || l.title != w.title || l.artist != w.artist || l.album != w.album ||
-            l.cover != w.cover || kotlin.math.abs(l.start - w.start) > 3000
+            l.cover != w.cover || l.button != w.button || kotlin.math.abs(l.start - w.start) > 3000
         if (!changed || now - sentAt < 2000) return
         last = w
         shown = true
         sentAt = now
         handler.post {
-            runCatching { nativeSet(fit(w.title), fit(w.artist.ifEmpty { "Unknown artist" }), fit(w.album), w.start, w.end, w.cover ?: "") }
+            runCatching { nativeSet(fit(w.title), fit(w.artist.ifEmpty { "Unknown artist" }), fit(w.album), w.start, w.end, w.cover ?: "", w.button) }
         }
+    }
+
+    // A Spotify search for the song (title and first artist), the same link as the desktop app uses.
+    fun spotifySearch(title: String, artist: String): String {
+        val first = artist.split(',', ';', '&').first().trim()
+        val q = if (first.isEmpty()) title.trim() else "${title.trim()} $first"
+        val sb = StringBuilder("https://open.spotify.com/search/")
+        for (b in q.toByteArray(Charsets.UTF_8)) {
+            val c = b.toInt() and 0xff
+            if ((c in 'A'.code..'Z'.code) || (c in 'a'.code..'z'.code) || (c in '0'.code..'9'.code) || c == '-'.code || c == '_'.code || c == '.'.code || c == '~'.code) sb.append(c.toChar())
+            else sb.append('%').append(String.format("%02X", c))
+            if (sb.length > 500) break
+        }
+        return sb.toString()
     }
 
     private fun clear() {

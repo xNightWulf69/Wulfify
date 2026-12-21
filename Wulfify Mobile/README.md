@@ -172,6 +172,18 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
 - Fixed: the playing notification sometimes never appeared. The media session is now handed to the
   playback service as soon as it is created, instead of waiting for another app to connect to it.
 
+## 0.6.8
+
+- The Discord SDK's voice-chat parts are kept out of the app's manifest (tools:node="remove"): no
+  microphone, Bluetooth or audio-settings permissions and no microphone service, since Wulfify only sets
+  the status.
+- Playlists can be reordered: Playlists > Reorder, then drag the handles. The order is shared with the PC
+  in the Jellyfin shared preferences ("pl|order": time in ms, then one key per line, the server playlist id
+  or n:name for local ones); the newest change wins (settings plOrderAt). Playlists the other device
+  doesn't know keep their place.
+- Discord: optional "Find on Spotify" button (Settings > Discord, on by default), added with the SDK's
+  ActivityButton; same Spotify search link as the desktop app. Discord only shows it to other people.
+
 ## 0.6.7
 
 - The APK only includes 64-bit ARM (arm64-v8a) native code (ndk abiFilters), so Discord's SDK adds about
