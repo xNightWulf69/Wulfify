@@ -5,11 +5,18 @@
 #include "discordpp.h"
 
 #include <jni.h>
+#include <android/log.h>
 #include <memory>
 #include <string>
 
 static std::shared_ptr<discordpp::Client> g_client;
 static uint64_t g_app = 0;
+// What Discord answered to the last status update, shown in Settings > Discord.
+static std::string g_last = "Waiting for a song";
+// 2 = Listening. If Discord refuses it for this application, fall back to 0 = Playing.
+static int g_type = 2;
+
+static void logi(const std::string& m) { __android_log_print(ANDROID_LOG_INFO, "WulfifyDiscord", "%s", m.c_str()); }
 
 static std::string jstr(JNIEnv* env, jstring s) {
     if (s == nullptr) return std::string();
@@ -40,7 +47,7 @@ Java_com_wulfify_mobile_DiscordPresence_nativeSet(JNIEnv* env, jobject, jstring 
 
     discordpp::Activity act;
     // 2 = Listening ("Listening to ..."), as on the desktop app.
-    act.SetType(static_cast<discordpp::ActivityTypes>(2));
+    act.SetType(static_cast<discordpp::ActivityTypes>(g_type));
     // 2 = show the song title (details) in the status line, as on the desktop app.
     act.SetStatusDisplayType(static_cast<discordpp::StatusDisplayTypes>(2));
     act.SetDetails(t);
@@ -58,7 +65,17 @@ Java_com_wulfify_mobile_DiscordPresence_nativeSet(JNIEnv* env, jobject, jstring 
         act.SetAssets(assets);
     }
 
-    g_client->UpdateRichPresence(act, [](discordpp::ClientResult) {});
+    int sent_type = g_type;
+    g_client->UpdateRichPresence(act, [sent_type](discordpp::ClientResult r) {
+        if (r.Successful()) {
+            g_last = sent_type == 2 ? "Discord accepted the status (Listening)" : "Discord accepted the status (shown as Playing)";
+        } else {
+            std::string err = r.Error();
+            g_last = "Discord refused the status (" + std::to_string(r.ErrorCode()) + "): " + err;
+            if (sent_type == 2) { g_type = 0; g_last += " (trying again as Playing)"; }
+        }
+        logi(g_last);
+    });
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -69,4 +86,15 @@ Java_com_wulfify_mobile_DiscordPresence_nativeClear(JNIEnv*, jobject) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_wulfify_mobile_DiscordPresence_nativeTick(JNIEnv*, jobject) {
     discordpp::RunCallbacks();
+}
+
+// What Discord last answered, and the activity type in use (for Settings > Discord and retries).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_wulfify_mobile_DiscordPresence_nativeLast(JNIEnv* env, jobject) {
+    return env->NewStringUTF(g_last.c_str());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_wulfify_mobile_DiscordPresence_nativeType(JNIEnv*, jobject) {
+    return g_type;
 }

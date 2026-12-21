@@ -19,6 +19,11 @@ android {
         targetSdk = 34
         versionCode = 13
         versionName = "0.6.7"
+        // Only 64-bit ARM phones (practically every phone from the last several years). Discord's SDK has a
+        // copy of its native library per processor type; keeping only this one keeps the APK small.
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildTypes {

@@ -38,6 +38,12 @@ object DiscordPresence {
     private external fun nativeSet(title: String, artist: String, album: String, startMs: Long, endMs: Long, cover: String)
     private external fun nativeClear()
     private external fun nativeTick()
+    private external fun nativeLast(): String
+    private external fun nativeType(): Int
+
+    // What Discord last answered (read on the discord thread), shown under the status in Settings.
+    var answer by mutableStateOf("")
+    @Volatile private var type = 2
 
     // Every call into Discord's library happens on this one thread.
     private val thread by lazy { HandlerThread("discord").also { it.start() } }
@@ -67,9 +73,19 @@ object DiscordPresence {
         handler.post { runCatching { nativeInit(id) }.onFailure { status = "Discord's SDK could not start" } }
         if (!ticking) {
             ticking = true
+            var n = 0
             val r = object : Runnable {
                 override fun run() {
                     runCatching { nativeTick() }
+                    if (++n % 10 == 0) runCatching {
+                        val a = nativeLast()
+                        val t = nativeType()
+                        Store.scope.launch {
+                            answer = a
+                            // Discord refused "Listening": send the status again as "Playing".
+                            if (t != type) { type = t; sentAt = 0L; last = null }
+                        }
+                    }
                     handler.postDelayed(this, 100)
                 }
             }

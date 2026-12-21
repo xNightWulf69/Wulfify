@@ -468,4 +468,7 @@ private fun DiscordTab() {
     if (DiscordPresence.status.isNotEmpty()) {
         Text(DiscordPresence.status, color = TEXT, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
     }
+    if (s.discord && DiscordPresence.answer.isNotEmpty()) {
+        Text(DiscordPresence.answer, color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+    }
 }

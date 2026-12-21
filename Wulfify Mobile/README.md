@@ -174,6 +174,8 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
 
 ## 0.6.7
 
+- The APK only includes 64-bit ARM (arm64-v8a) native code (ndk abiFilters), so Discord's SDK adds about
+  a quarter of what it did with all four processor types. 32-bit phones and x86 emulators are not supported.
 - Gradle is pinned to 8.14.3 with the Gradle wrapper (gradle/wrapper). The Android Gradle plugin used
   here (8.5.2) can't build native code on Gradle 9 (NoSuchMethodError Project.exec while configuring
   C/C++), which the Discord part needs. In Android Studio: Settings > Build, Execution, Deployment >
