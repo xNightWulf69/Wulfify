@@ -12,7 +12,7 @@ import java.time.ZonedDateTime
 // Every song listened to for at least 30 seconds (or half of a short song) is added to plays.log in the
 // app's files, one line per play:
 //   start time (unix seconds) <TAB> seconds listened <TAB> song key <TAB> title <TAB> artist <TAB> album
-// Skips and paused time do not count. Nothing leaves the phone.
+// Skips and paused time do not count. Your Wrapped also counts the other devices: see PlaySync.kt.
 object Stats {
     class Listen(val key: String, val title: String, val artist: String, val album: String, val dur: Double) {
         val start: Long = System.currentTimeMillis() / 1000
@@ -38,6 +38,7 @@ object Stats {
         runCatching { file().appendText(line) }
         version++
         cache = null
+        allCache = null
     }
 
     private var cache: List<Play>? = null
@@ -57,11 +58,27 @@ object Stats {
         return list
     }
 
+    // This phone's plays and the other devices' shared ones, in time order (for Your Wrapped and Home).
+    private var allCache: List<Play>? = null
+
+    fun loadAll(): List<Play> {
+        allCache?.let { return it }
+        val list = (load() + runCatching { PlaySync.loadShared() }.getOrDefault(emptyList())).sortedBy { it.start }
+        allCache = list
+        return list
+    }
+
+    // Another device's plays arrived: open pages read them again.
+    fun sharedChanged() {
+        allCache = null
+        version++
+    }
+
     // The last plays, newest first, one per song.
     fun recent(n: Int): List<Play> {
         val seen = HashSet<String>()
         val out = ArrayList<Play>()
-        for (p in load().asReversed()) {
+        for (p in loadAll().asReversed()) {
             if (seen.add(p.key)) { out.add(p); if (out.size >= n) break }
         }
         return out

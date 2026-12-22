@@ -50,6 +50,10 @@ object DiscordPresence {
     private val handler by lazy { Handler(thread.looper) }
     private var initId = 0L
     private var ticking = false
+    // Discord's SDK needs one of Wulfify's screens (an Activity) before it starts: without one it crashes
+    // the whole app (it asks that screen for the app's context). When playback is started from the widget
+    // or the notification with the app closed, the status waits until a screen has been opened.
+    @Volatile private var attached = false
 
     fun appId(): String = Store.settings.discordAppId.trim().ifEmpty { pcAppId.trim() }
     fun imgbb(): String = Store.settings.discordImgbb.trim().ifEmpty { pcImgbb.trim() }
@@ -64,10 +68,12 @@ object DiscordPresence {
             Class.forName("com.discord.socialsdk.DiscordSocialSdkInit")
                 .getMethod("setEngineActivity", Activity::class.java)
                 .invoke(null, a)
+            attached = true
         }.onFailure { status = "Discord's SDK could not start: ${it.javaClass.simpleName}" }
     }
 
     private fun ensureInit(id: Long) {
+        if (!attached) return
         if (initId == id) return
         initId = id
         handler.post { runCatching { nativeInit(id) }.onFailure { status = "Discord's SDK could not start" } }
@@ -122,6 +128,7 @@ object DiscordPresence {
         if (!available) { status = "Needs Discord's SDK in the app (see the README)."; return }
         val id = appId().toLongOrNull()
         if (id == null) { if (shown) clear(); status = "Enter your Discord application ID."; return }
+        if (!attached) { status = "Starts the next time Wulfify is opened."; return }
         ensureInit(id)
         val t = Engine.current
         val playing = t != null && Engine.isPlaying && !Engine.following

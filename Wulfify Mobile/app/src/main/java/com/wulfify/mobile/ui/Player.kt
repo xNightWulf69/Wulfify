@@ -166,10 +166,12 @@ fun NowPlayingScreen() {
         // Blurred artwork as the backdrop (cross-fades to the next song's)
         SmoothImage(
             Media.cover(t, 300),
-            Modifier.fillMaxSize().alpha(0.55f).then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(60.dp) else Modifier),
+            Modifier.fillMaxSize().alpha(0.85f).then(if (Build.VERSION.SDK_INT >= 31) Modifier.blur(60.dp) else Modifier),
             300,
         )
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0, 0, 0, 120), Color(0, 0, 0, 215)))))
+        // Darkened enough for the text, light enough that the cover's colours tint the screen; the cover
+        // itself stays clearly brighter than this backdrop.
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0, 0, 0, 70), Color(0, 0, 0, 120), Color(0, 0, 0, 175)))))
 
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 22.dp)) {
             // top bar

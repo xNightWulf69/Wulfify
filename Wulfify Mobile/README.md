@@ -172,6 +172,21 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
 - Fixed: the playing notification sometimes never appeared. The media session is now handed to the
   playback service as soon as it is created, instead of waiting for another app to connect to it.
 
+## 0.6.9
+
+- Crash fix: Discord's SDK asks DiscordSocialSdkInit for the app context through the attached Activity and
+  crashes when none was attached (playback started from the widget with the app closed). The status now
+  only starts once an Activity was attached (MainActivity or WidgetActionActivity). Widget buttons always
+  go through WidgetActionActivity, which also makes starting the playback service from the widget allowed.
+- Your Wrapped counts the PC too (PlaySync.kt; the same server records as the desktop app, see its README).
+  Home's Recently played also includes the other devices' plays.
+- Play after a long pause: if the server dropped the stream the song is loaded again at the same place
+  (once more on an error within 15 s of pressing play) instead of the error skipping to the next song.
+- A list's play button resumes that list's queue when it is the one loaded (playing or paused), instead
+  of starting it again with a new shuffle. Shuffle play moved into the 3-dot menu.
+- Smaller sort chips (Pill small = true).
+- Now playing: the blurred cover behind the player is brighter (alpha 0.85, lighter dark overlay).
+
 ## 0.6.8
 
 - The Discord SDK's voice-chat parts are kept out of the app's manifest (tools:node="remove"): no

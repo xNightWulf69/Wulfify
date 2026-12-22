@@ -162,7 +162,7 @@ fun WrappedPage() {
     var periodIdx by rememberSaveable { mutableStateOf(0) }
     var topKind by rememberSaveable { mutableStateOf(0) }
     val ver = Stats.version
-    val plays by produceState(emptyList<Stats.Play>(), ver) { value = withContext(Dispatchers.IO) { Stats.load() } }
+    val plays by produceState(emptyList<Stats.Play>(), ver) { value = withContext(Dispatchers.IO) { Stats.loadAll() } }
     val periods = remember(plays) {
         val now = Stats.thisYear() as Stats.Period.Year
         listOf(Stats.thisYear(), Stats.thisMonth(), Stats.Period.AllTime) +

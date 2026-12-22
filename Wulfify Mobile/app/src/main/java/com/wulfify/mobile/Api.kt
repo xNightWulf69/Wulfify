@@ -218,6 +218,21 @@ object JF {
     private fun offsetsDoc(s: Server): JSONObject =
         JSONObject(raw(s, "GET", "/DisplayPreferences/$OFFSETS_ID", listOf("userId" to s.userId, "client" to "wulfify")))
 
+    // A device's plays for one year (Your Wrapped across devices, see PlaySync.kt).
+    private fun playsId(dev: String, year: Int) = "wulfify-plays-" + dev.filter { it.isLetterOrDigit() || it == '-' || it == '_' } + "-" + year
+
+    fun getPlays(s: Server, dev: String, year: Int): String {
+        val id = playsId(dev, year)
+        val doc = JSONObject(raw(s, "GET", "/DisplayPreferences/$id", listOf("userId" to s.userId, "client" to "wulfify")))
+        return doc.optJSONObject("CustomPrefs")?.optString("p") ?: ""
+    }
+
+    fun putPlays(s: Server, dev: String, year: Int, body: String) {
+        val id = playsId(dev, year)
+        val doc = JSONObject().put("Id", id).put("Client", "wulfify").put("CustomPrefs", JSONObject().put("p", body))
+        raw(s, "POST", "/DisplayPreferences/$id", listOf("userId" to s.userId, "client" to "wulfify"), body = doc.toString())
+    }
+
     // The whole shared preferences of this user (lyric offsets, and the PC's Discord settings as dc|...).
     fun sharedPrefs(s: Server): JSONObject = offsetsDoc(s).optJSONObject("CustomPrefs") ?: JSONObject()
 
@@ -597,6 +612,7 @@ object PlaylistSync {
     // its own status, so the PC stops showing the phone's song for it.
     fun syncDiscord(s: Server) {
         val prefs = runCatching { JF.sharedPrefs(s) }.getOrNull() ?: return
+        runCatching { PlaySync.run(s, prefs) }
         prefs.optString("pl|order").takeIf { it.isNotEmpty() }?.let { o -> Store.scope.launch { Store.applyPlaylistOrder(o) } }
         val pcId = prefs.optString("dc|client").trim()
         val pcKey = prefs.optString("dc|imgbb").trim()

@@ -10,6 +10,8 @@ class WidgetActionActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Lets the Discord status start with playback from the widget (Discord's SDK needs a screen).
+        runCatching { DiscordPresence.attach(this) }
         runCatching { act(intent?.getStringExtra(EXTRA_ACTION) ?: "play") }
         finish()
         overridePendingTransition(0, 0)

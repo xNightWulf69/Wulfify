@@ -345,15 +345,17 @@ fun Muted(text: String, size: Int = 12, modifier: Modifier = Modifier, maxLines:
 }
 
 @Composable
-fun Pill(text: String, icon: ImageVector? = null, primary: Boolean = false, active: Boolean = false, onClick: () -> Unit) {
+fun Pill(text: String, icon: ImageVector? = null, primary: Boolean = false, active: Boolean = false, small: Boolean = false, onClick: () -> Unit) {
     val bg = if (primary) ACCENT else if (active) CONTROLS_LIGHT else CONTROLS
     val fg = if (primary) onColor(ACCENT) else TEXT
+    // small: the sort chips (lower and a little narrower than the action pills).
     Row(
-        Modifier.clip(RoundedCornerShape(50)).background(bg).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier.clip(RoundedCornerShape(50)).background(bg).clickable(onClick = onClick)
+            .padding(horizontal = if (small) 11.dp else 14.dp, vertical = if (small) 5.dp else 9.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (small) 4.dp else 6.dp),
     ) {
-        if (icon != null) Icon(icon, null, tint = fg, modifier = Modifier.size(18.dp))
-        Text(text, color = fg, fontSize = 13.sp, maxLines = 1)
+        if (icon != null) Icon(icon, null, tint = fg, modifier = Modifier.size(if (small) 15.dp else 18.dp))
+        Text(text, color = fg, fontSize = if (small) 12.sp else 13.sp, maxLines = 1)
     }
 }
 

@@ -183,6 +183,8 @@ fun TrackListPage(
     val remote = remember(shown) { shown.filter { it.isRemote } }
     val allDone = remote.isNotEmpty() && remote.all { it.key in Store.downloaded }
     val here = Engine.playingList(shown)
+    // This list is the one loaded (playing or paused): play / pause carries on with the same queue.
+    val loaded = Engine.loadedList(shown)
     val selecting = selected.isNotEmpty()
     val selTracks = shown.filter { it.key in selected }
 
@@ -280,9 +282,8 @@ fun TrackListPage(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     RoundBtn(if (here) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, 52.dp) {
-                        if (here) Engine.playPause(false) else Engine.playList(shown, null)
+                        if (here) Engine.playPause(false) else if (loaded) Engine.playPause(true) else Engine.playList(shown, null)
                     }
-                    RoundBtn(Icons.Rounded.Shuffle, 44.dp, primary = false) { Engine.playList(shown, null, forceShuffle = true) }
                     if (Downloads.active.isNotEmpty()) {
                         // While anything is downloading (a song, a selection or a whole list) this stops it all.
                         Pill("Stop downloading", Icons.Rounded.Close) { Downloads.stopAll() }
@@ -295,6 +296,11 @@ fun TrackListPage(
                     Box {
                         RoundBtn(Icons.Rounded.MoreVert, 44.dp, primary = false) { menuOpen = true }
                         DropdownMenu(menuOpen, { menuOpen = false }) {
+                            if (shown.isNotEmpty()) DropdownMenuItem(
+                                { Text("Shuffle play") },
+                                { menuOpen = false; Engine.playList(shown, null, forceShuffle = true) },
+                                leadingIcon = { Icon(Icons.Rounded.Shuffle, null, tint = MUTED) },
+                            )
                             if (onAddSongs != null) DropdownMenuItem({ Text("Add songs") }, { menuOpen = false; onAddSongs() })
                             if (onRename != null) DropdownMenuItem({ Text("Rename") }, { menuOpen = false; onRename() })
                             if (onDelete != null) DropdownMenuItem({ Text("Delete playlist") }, { menuOpen = false; onDelete() })
@@ -316,13 +322,13 @@ fun TrackListPage(
         item {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 sortNames.forEachIndexed { i, n ->
-                    Pill(n, if (sortCol == i) (if (asc) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward) else null, active = sortCol == i) {
+                    Pill(n, if (sortCol == i) (if (asc) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward) else null, active = sortCol == i, small = true) {
                         if (sortCol == i) asc = !asc else { sortCol = i; asc = true }
                     }
                 }
                 Pill(
-                    when (dlFilter) { 1 -> "Downloaded"; 2 -> "Not downloaded"; else -> "All songs" },
-                    if (dlFilter == 1) WulfIcons.Downloaded else WulfIcons.Download, active = dlFilter != 0,
+                    text = when (dlFilter) { 1 -> "Downloaded"; 2 -> "Not downloaded"; else -> "All songs" },
+                    icon = if (dlFilter == 1) WulfIcons.Downloaded else WulfIcons.Download, active = dlFilter != 0, small = true,
                 ) { dlFilter = (dlFilter + 1) % 3 }
             }
         }

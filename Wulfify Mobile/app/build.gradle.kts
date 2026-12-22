@@ -17,8 +17,8 @@ android {
         applicationId = "com.wulfify.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.6.8"
+        versionCode = 15
+        versionName = "0.6.9"
         // Only 64-bit ARM phones (practically every phone from the last several years). Discord's SDK has a
         // copy of its native library per processor type; keeping only this one keeps the APK small.
         ndk {

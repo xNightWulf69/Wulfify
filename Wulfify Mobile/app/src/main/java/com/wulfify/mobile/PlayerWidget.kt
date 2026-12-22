@@ -161,9 +161,11 @@ object PlayerWidget {
         val s = snap()
         ensureArt(app, s)
         val mgr = AppWidgetManager.getInstance(app)
-        // With no playback service the buttons open Wulfify's invisible widget page, which may start it
-        // (a widget button may always open a page); otherwise they go straight to the player.
-        val direct = PlaybackService.running || Engine.following
+        // The buttons always open Wulfify's invisible widget page: Android always lets a widget button open
+        // a page, which may then start playback and the playback service. Sending them straight to the
+        // player only worked while the app was running; after Android closed it, the buttons still went
+        // that way and playback started without a screen (which also crashed the Discord status).
+        val direct = false
         for (id in ids) {
             val v = variantFor(mgr, id)
             variants[id] = v

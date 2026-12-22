@@ -145,9 +145,22 @@ object Engine {
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_ENDED && !following) onEnded()
+            if (state == Player.STATE_READY) retriedKey = null
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (!following) { isPlaying = playWhenReady; syncReport(true) } }
         override fun onPlayerError(error: PlaybackException) {
+            // Pressing play after a pause: the connection to the server may have gone stale. Load the same
+            // song again at the same place once before treating it as unplayable.
+            val c0 = current
+            if (c0 != null && System.currentTimeMillis() - resumeAt < 15000 && retriedKey != c0.key) {
+                retriedKey = c0.key
+                resumeAt = 0L
+                Store.scope.launch {
+                    delay(400)
+                    if (current?.key == c0.key && !following) startTrack(c0, if (posShown > 1.0) posShown else 0.0, true)
+                }
+                return
+            }
             // A network error on a song that isn't downloaded means the server can't be reached: from now
             // on Next and auto-play skip to downloaded songs instead of trying (and waiting on) each one.
             val c = current
@@ -491,6 +504,9 @@ object Engine {
 
     // The song loaded in this phone's player (current can show another device's song while following).
     private var loadedKey: String? = null
+    // When play was last pressed after a pause, and the song already retried after an error then.
+    private var resumeAt = 0L
+    private var retriedKey: String? = null
 
     // The song being listened to now, for Your Wrapped. Only time actually played counts.
     private var listen: Stats.Listen? = null
@@ -607,6 +623,15 @@ object Engine {
         val c = current ?: return false
         if (following) return list.any { it.key == c.key }
         if (context.size != list.size) return false
+        val keys = context.mapTo(HashSet()) { it.key }
+        return list.all { it.key in keys }
+    }
+
+    // This list is the one loaded here, playing or paused (so its play button resumes instead of restarting).
+    fun loadedList(list: List<Track>): Boolean {
+        val c = current ?: return false
+        if (following) return list.any { it.key == c.key }
+        if (context.isEmpty() || context.size != list.size) return false
         val keys = context.mapTo(HashSet()) { it.key }
         return list.all { it.key in keys }
     }
@@ -788,7 +813,15 @@ object Engine {
         // was still loaded here. Now it carries on with the song shown, from where it was.
         val c = current
         if (play && c != null && c.key != loadedKey) { resumeShown(c); return }
-        if (play) ensureService() else dropTail()
+        // After a long pause the server can drop the stream, and the player stops with an error. Play then
+        // used to fail and the error skipped to the next song. Now the same song is loaded again and carries
+        // on from where it was paused.
+        if (play && c != null && (player.playbackState == Player.STATE_IDLE || player.playerError != null)) {
+            resumeAt = System.currentTimeMillis()
+            startTrack(c, if (posShown > 1.0 && (c.dur <= 0 || posShown < c.dur - 2.0)) posShown else 0.0, true)
+            return
+        }
+        if (play) { ensureService(); resumeAt = System.currentTimeMillis() } else dropTail()
         player.playWhenReady = play
         isPlaying = play
         syncReport(true)
