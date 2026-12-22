@@ -113,10 +113,13 @@ pub(crate) fn pointer_hand(ctx: &egui::Context) {
     let key = egui::Id::new("wulfify_no_hand");
     let skip: Vec<egui::Id> = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Id>>(key)));
     let hovered: Vec<egui::Id> = ctx.interaction_snapshot(|s| s.hovered.iter().copied().collect());
-    // A window area's own background (the sidebar card, panels, popups) also counts as clickable in
-    // egui; it has the same id as its layer. Those are backgrounds, not buttons, so they keep the arrow.
+    // A panel's own background (the sidebar card, the player, popups and windows) also counts as clickable
+    // in egui: an interactable Area registers its whole rect as a click area, with the id
+    // layer_id.with("move"). Those are backgrounds, not buttons, so they keep the arrow.
     let hand = hovered.into_iter().filter(|id| !skip.contains(id))
-        .any(|id| ctx.read_response(id).map_or(false, |r| r.enabled && r.sense.click && r.layer_id.id != id));
+        .any(|id| ctx.read_response(id).map_or(false, |r| {
+            r.enabled && r.sense.click && r.layer_id.id != id && r.layer_id.id.with("move") != id
+        }));
     if hand { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
 }
 
@@ -1155,6 +1158,12 @@ impl WulfifyApp {
 
     // Resumes the paused song, with this list (as sorted on screen) as what plays next.
     fn resume_in_view(&mut self, visible: &[usize]) {
+        // Paused from this same list: carry on with the same queue and shuffle order (it used to be
+        // shuffled again every time play was pressed).
+        if !self.context_key.is_empty() && self.context_key == self.current_view_key() && self.context.len() == visible.len() {
+            self.toggle_play();
+            return;
+        }
         self.context = visible.iter().filter_map(|i| self.library.tracks.get(*i)).map(|t| t.path.clone()).collect();
         self.context_key = self.current_view_key();
         self.shuffle_q.clear();
@@ -2805,9 +2814,30 @@ impl WulfifyApp {
         self.push_pl(server::PlaylistOp::PushPref { key: "pl|order".into(), val: v });
     }
 
+    // Your Wrapped counts every device: puts this PC's plays on the server for each year whose count
+    // changed, and fetches another device's year when its count differs from the copy kept here.
+    fn sync_plays(&mut self, devs: &[(String, String)]) {
+        let me = remote::machine_id();
+        let own = stats::load();
+        let years = stats::own_years(&own);
+        let mine: HashMap<i32, usize> = devs.iter().find(|(d, _)| *d == me).map(|(_, v)| stats::parse_index(v).into_iter().collect()).unwrap_or_default();
+        let index = stats::index_string("PC", &years);
+        for (y, (n, body)) in &years {
+            if mine.get(y) != Some(n) {
+                self.push_pl(server::PlaylistOp::PushPlays { dev: me.clone(), year: *y, body: body.clone(), index: index.clone() });
+            }
+        }
+        for (dev, v) in devs {
+            if *dev == me { continue; }
+            for (y, n) in stats::parse_index(v) {
+                if stats::shared_count(dev, y) != n { self.push_pl(server::PlaylistOp::PullPlays { dev: dev.clone(), year: y }); }
+            }
+        }
+    }
+
     fn push_pl(&mut self, op: server::PlaylistOp) {
         // While local changes are on their way to the server, a refreshed list must not overwrite them.
-        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. }) {
+        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. }) {
             self.pl_hold_until = Instant::now() + Duration::from_secs(8);
         }
         if let Some(s) = self.servers.iter().find(|s| s.kind == server::Kind::Jellyfin).cloned() {
@@ -2917,7 +2947,8 @@ impl WulfifyApp {
                         self.library.save();
                     }
                 }
-                server::PlaylistMsg::Offsets { mut map, order } => {
+                server::PlaylistMsg::Offsets { mut map, order, devs } => {
+                    self.sync_plays(&devs);
                     // The phone (or another PC) changed the playlist order more recently than this PC.
                     if let Some(o) = order {
                         let mut lines = o.lines();
@@ -3004,6 +3035,11 @@ impl WulfifyApp {
                         self.lyrics_offsets.insert(seeded_key, 1.0);
                         settings::save_offsets(&self.lyrics_offsets);
                     }
+                }
+                server::PlaylistMsg::Plays { dev, year, body } => {
+                    // Another device's plays for a year: kept here, then counted in Your Wrapped.
+                    stats::save_shared(&dev, year, &body);
+                    self.plays_dirty_log = true;
                 }
                 server::PlaylistMsg::Created { server_id, name, id } => {
                     if let Some(p) = self.library.playlists.iter_mut().find(|p| p.remote_id.is_empty() && p.remote_name.eq_ignore_ascii_case(&name)) {
@@ -4966,7 +5002,24 @@ impl eframe::App for WulfifyApp {
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(band).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let here = self.view_is_playing(&visible);
-                if icon_button(ui, egui::vec2(50.0, 50.0), if here { "pause" } else { "play" }, false, true).on_hover_text(if here { "Pause" } else { "Play" }).clicked() {
+                let pr = icon_button(ui, egui::vec2(50.0, 50.0), if here { "pause" } else { "play" }, false, true)
+                    .on_hover_text(if here { "Pause" } else { "Play\nHold to shuffle the list again" });
+                // Hold the button for half a second: start the list again with shuffle on and a fresh order.
+                let held_id = ui.id().with("play_hold");
+                let fired = ui.ctx().data(|d| d.get_temp::<bool>(held_id)).unwrap_or(false);
+                if pr.is_pointer_button_down_on() {
+                    let held = ui.ctx().input(|i| i.pointer.press_start_time().map_or(0.0, |t| i.time - t));
+                    if !fired && held > 0.5 && !visible.is_empty() {
+                        ui.ctx().data_mut(|d| d.insert_temp(held_id, true));
+                        if !self.shuffle_active() { self.toggle_shuffle(); }
+                        self.play_view(&visible);
+                        self.status = "Shuffled the list again".into();
+                    }
+                    ui.ctx().request_repaint();
+                } else if fired && !ui.ctx().input(|i| i.pointer.any_down()) {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(held_id));
+                }
+                if pr.clicked() && !fired {
                     if here { self.toggle_play(); }
                     else if self.view_holds_paused(&visible) { self.resume_in_view(&visible); }
                     else { self.play_view(&visible); }

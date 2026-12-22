@@ -1,6 +1,6 @@
 [package]
 name = "wulfify"
-version = "0.6.8"
+version = "0.6.9"
 edition = "2021"
 description = "Wulfify, a Spotify-inspired music player for Windows"
 

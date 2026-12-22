@@ -109,11 +109,23 @@ impl WulfifyApp {
         }
     }
 
-    // The listening log, read again only after something was added.
+    // The listening log (this PC's plus the other devices' shared ones), read again only after something
+    // was added. Other devices' songs get this PC's key where the library has the same song.
     pub(crate) fn plays(&mut self) -> Arc<Vec<stats::Play>> {
         if self.plays_dirty_log || self.plays_cache.is_none() {
             self.plays_dirty_log = false;
-            self.plays_cache = Some(Arc::new(stats::load()));
+            let mut by_item = std::collections::HashMap::new();
+            let mut by_name = std::collections::HashMap::new();
+            for t in &self.library.tracks {
+                let key = t.path.to_string_lossy().to_string();
+                let c = stats::canon(&key, &t.title, &t.artist);
+                if let Some(id) = c.strip_prefix("i:") { by_item.insert(id.to_string(), key.clone()); }
+                by_name.entry(stats::canon("", &t.title, &t.artist)).or_insert(key);
+            }
+            let mut all = stats::load();
+            all.extend(stats::load_shared(&by_item, &by_name));
+            all.sort_by_key(|p| p.start);
+            self.plays_cache = Some(Arc::new(all));
         }
         self.plays_cache.clone().unwrap_or_default()
     }

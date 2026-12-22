@@ -48,7 +48,7 @@ fn nanos() -> u128 {
 }
 
 // A random id that is created once per installation and stored in the data folder.
-fn machine_id() -> String {
+pub(crate) fn machine_id() -> String {
     let file = data_dir().map(|d| d.join("device_id.txt"));
     if let Some(f) = &file {
         if let Ok(s) = std::fs::read_to_string(f) {

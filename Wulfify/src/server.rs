@@ -498,7 +498,9 @@ pub enum PlaylistMsg {
     Remote { server_id: String, playlists: Vec<RemotePlaylist> },
     Favorites { server_id: String, ids: Vec<String> },
     // Lyric offsets (and dc|phone), plus the shared playlist order ("pl|order": time, then one key per line).
-    Offsets { map: HashMap<String, f64>, order: Option<String> },
+    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)> },
+    // Another device's plays for one year (for Your Wrapped).
+    Plays { dev: String, year: i32, body: String },
     Created { server_id: String, name: String, id: String },
     CreateFailed { name: String, err: String },
     Failed(String),
@@ -518,6 +520,9 @@ pub enum PlaylistOp {
     PushOffset { key: String, val: f64 },
     // A text value in the shared preferences (the Discord settings for the phone, as dc|...).
     PushPref { key: String, val: String },
+    // This device's plays for one year, and its index line ("pd|<device>") in the shared preferences.
+    PushPlays { dev: String, year: i32, body: String, index: String },
+    PullPlays { dev: String, year: i32 },
     Fav { item: String, on: bool },
     Create { name: String, items: Vec<String> },
     Add { key: PlKey, items: Vec<String> },
@@ -716,10 +721,14 @@ fn jf_offsets_doc(s: &mut Server) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>), String> {
+fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>, Vec<(String, String)>), String> {
     let doc = jf_offsets_doc(s)?;
     let mut out = HashMap::new();
     let order = doc.get("CustomPrefs").and_then(|m| m.get("pl|order")).and_then(|v| v.as_str()).map(|v| v.to_string());
+    // Devices sharing their plays: "pd|<device>" -> "label|year:count,...".
+    let devs: Vec<(String, String)> = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(|m| {
+        m.iter().filter_map(|(k, v)| Some((k.strip_prefix("pd|")?.to_string(), v.as_str()?.to_string()))).collect()
+    }).unwrap_or_default();
     if let Some(m) = doc.get("CustomPrefs").and_then(|x| x.as_object()) {
         for (k, v) in m {
             // Lyric offsets, plus dc|phone: 1 while the phone sets its own Discord status.
@@ -727,7 +736,7 @@ fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>), 
             if let Some(f) = v.as_str().and_then(|x| x.parse::<f64>().ok()) { out.insert(k.clone(), f); }
         }
     }
-    Ok((out, order))
+    Ok((out, order, devs))
 }
 
 fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
@@ -740,6 +749,27 @@ fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
     let path = format!("/DisplayPreferences/{OFFSETS_ID}");
     jf_send(s, &|s| jf_req(s, "POST", &path).query("userId", &s.user_id).query("client", "wulfify").send_json(doc.clone()))?;
     Ok(())
+}
+
+// A device's plays for one year live in their own preferences record, so the shared one stays small.
+fn plays_doc_id(dev: &str, year: i32) -> String {
+    let dev: String = dev.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    format!("wulfify-plays-{dev}-{year}")
+}
+
+fn jf_put_plays(s: &mut Server, dev: &str, year: i32, body: &str) -> Result<(), String> {
+    let id = plays_doc_id(dev, year);
+    let doc = serde_json::json!({ "Id": id, "Client": "wulfify", "CustomPrefs": { "p": body } });
+    let path = format!("/DisplayPreferences/{id}");
+    jf_send(s, &|s| jf_req(s, "POST", &path).query("userId", &s.user_id).query("client", "wulfify").send_json(doc.clone()))?;
+    Ok(())
+}
+
+fn jf_get_plays(s: &mut Server, dev: &str, year: i32) -> Result<String, String> {
+    let path = format!("/DisplayPreferences/{}", plays_doc_id(dev, year));
+    let doc = jf_send(s, &|s| jf_req(s, "GET", &path).query("userId", &s.user_id).query("client", "wulfify").call())?
+        .into_json::<Value>().map_err(|e| e.to_string())?;
+    Ok(doc.get("CustomPrefs").and_then(|m| m.get("p")).and_then(|v| v.as_str()).unwrap_or("").to_string())
 }
 
 fn jf_set_pref(s: &mut Server, key: &str, val: &str) -> Result<(), String> {
@@ -772,13 +802,21 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
             }
-            if let Ok((map, order)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order }); }
+            if let Ok((map, order, devs)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs }); }
         }
         PlaylistOp::PullOffsets => {
-            if let Ok((map, order)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order }); }
+            if let Ok((map, order, devs)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs }); }
         }
         PlaylistOp::PushOffset { key, val } => { jf_set_offset(s, &key, val)?; }
         PlaylistOp::PushPref { key, val } => { jf_set_pref(s, &key, &val)?; }
+        PlaylistOp::PushPlays { dev, year, body, index } => {
+            jf_put_plays(s, &dev, year, &body)?;
+            jf_set_pref(s, &format!("pd|{dev}"), &index)?;
+        }
+        PlaylistOp::PullPlays { dev, year } => {
+            let body = jf_get_plays(s, &dev, year)?;
+            let _ = tx.send(PlaylistMsg::Plays { dev, year, body });
+        }
         PlaylistOp::RefreshFavs => {
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
@@ -888,8 +926,8 @@ pub fn spawn_playlist_worker(rx: Receiver<(Server, PlaylistOp)>, tx: Sender<Play
                 continue;
             }
             let kind = match &op {
-                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets => None,
-                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } => Some("offsets"),
+                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } => None,
+                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } => Some("offsets"),
                 PlaylistOp::Fav { .. } => Some("favs"),
                 _ => Some("playlists"),
             };

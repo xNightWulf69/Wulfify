@@ -5,6 +5,11 @@
 //   start time (unix seconds) <TAB> seconds listened <TAB> song key <TAB> title <TAB> artist <TAB> album
 // Title, artist and album are kept in the line so a song still counts after it leaves the library.
 // Skips (under 30 seconds) are not counted. Time spent paused is not counted.
+//
+// Your Wrapped counts the phone too: each device puts its own plays on the Jellyfin server (one record per
+// device per year, "wulfify-plays-<device>-<year>") and reads the other devices' records into
+// plays_shared/<device>-<year>.log. Songs are matched across devices by their server item id ("i:<id>"),
+// or by title and artist for local files ("t:<title>|<artist>").
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::collections::{HashMap, HashSet};
@@ -271,3 +276,84 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 
 pub fn now_period_year() -> Period { Period::Year(Local::now().year()) }
 pub fn now_period_month() -> Period { let n = Local::now(); Period::Month(n.year(), n.month()) }
+
+// ---- sharing plays between devices (see the top of this file) ----
+
+fn shared_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "Wulfify", "Wulfify").map(|p| p.data_dir().join("plays_shared"))
+}
+
+// The name a song has on every device: its server item id, or its title and artist.
+pub fn canon(key: &str, title: &str, artist: &str) -> String {
+    if let Some(rest) = key.strip_prefix("remote://") {
+        if let Some(id) = rest.rsplit('/').next().filter(|x| !x.is_empty()) { return format!("i:{id}"); }
+    }
+    format!("t:{}|{}", title.trim().to_lowercase(), artist.trim().to_lowercase())
+}
+
+fn year_of(start: i64) -> i32 {
+    Local.timestamp_opt(start, 0).single().map(|d| d.year()).unwrap_or(1970)
+}
+
+// This device's plays per year: how many, and the lines to share (with every song named by canon()).
+pub fn own_years(plays: &[Play]) -> std::collections::BTreeMap<i32, (usize, String)> {
+    let mut out: std::collections::BTreeMap<i32, (usize, String)> = std::collections::BTreeMap::new();
+    for p in plays {
+        let e = out.entry(year_of(p.start)).or_insert((0, String::new()));
+        e.0 += 1;
+        e.1.push_str(&format!("{}\t{:.0}\t{}\t{}\t{}\t{}\n", p.start, p.secs, clean(&canon(&p.key, &p.title, &p.artist)), clean(&p.title), clean(&p.artist), clean(&p.album)));
+    }
+    out
+}
+
+// "label|2025:812,2026:1440": a device's name and how many plays it shared for each year.
+pub fn index_string(label: &str, years: &std::collections::BTreeMap<i32, (usize, String)>) -> String {
+    let y: Vec<String> = years.iter().map(|(y, (n, _))| format!("{y}:{n}")).collect();
+    format!("{}|{}", label.replace('|', " "), y.join(","))
+}
+
+pub fn parse_index(v: &str) -> Vec<(i32, usize)> {
+    v.split_once('|').map(|(_, y)| y).unwrap_or("").split(',')
+        .filter_map(|p| { let (a, b) = p.split_once(':')?; Some((a.trim().parse().ok()?, b.trim().parse().ok()?)) })
+        .collect()
+}
+
+fn shared_file(dev: &str, year: i32) -> Option<PathBuf> {
+    let dev: String = dev.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    shared_dir().map(|d| d.join(format!("{dev}-{year}.log")))
+}
+
+// How many plays the copy kept here of another device's year has (to know when it changed).
+pub fn shared_count(dev: &str, year: i32) -> usize {
+    shared_file(dev, year).and_then(|f| std::fs::read_to_string(f).ok()).map_or(0, |t| t.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+pub fn save_shared(dev: &str, year: i32, body: &str) {
+    if let Some(f) = shared_file(dev, year) {
+        if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(f, body);
+    }
+}
+
+// The other devices' plays, with each song given this PC's own key where the library has it (so covers
+// and playing from Wrapped work), otherwise its shared name.
+pub fn load_shared(by_item: &HashMap<String, String>, by_name: &HashMap<String, String>) -> Vec<Play> {
+    let Some(dir) = shared_dir() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        for l in text.lines() {
+            let mut it = l.split('\t');
+            let (Some(st), Some(se), Some(k)) = (it.next(), it.next(), it.next()) else { continue };
+            let (Ok(start), Ok(secs)) = (st.parse::<i64>(), se.parse::<f64>()) else { continue };
+            let title = it.next().unwrap_or("").to_string();
+            let artist = it.next().unwrap_or("").to_string();
+            let album = it.next().unwrap_or("").to_string();
+            let key = if let Some(id) = k.strip_prefix("i:") { by_item.get(id).cloned() } else { by_name.get(k).cloned() }
+                .unwrap_or_else(|| k.to_string());
+            out.push(Play { start, secs, key, title, artist, album });
+        }
+    }
+    out
+}

@@ -393,6 +393,20 @@ the gear menu at the top right of the lyrics page.
   target\, can be deleted at any time. (target\release\build\...\out only holds the exe icon and file
   details made while building; nothing runs from it.)
 
+### 0.6.9
+
+- Your Wrapped counts the phone too. Each device puts its plays on Jellyfin, one DisplayPreferences record
+  per device per year ("wulfify-plays-<device>-<year>", CustomPrefs "p" = the play lines), and lists
+  itself in the shared preferences as "pd|<device>" = "label|year:count,...". A year is uploaded when its
+  count differs from that index, and another device's year is downloaded into plays_shared/ when its count
+  differs from the copy kept here. Songs are matched across devices by server item id ("i:<id>") or by
+  title and artist ("t:<title>|<artist>"), then given this PC's own key where the library has the song.
+- The big play button resumes a list paused from that same list with the same queue and shuffle order
+  (it used to shuffle again). Holding it for half a second starts the list again with shuffle on and a
+  fresh order.
+- Pointer: an interactable Area's background registers as a click area with the id
+  layer_id.with("move"); it no longer counts as a button, so the sidebar and other panels keep the arrow.
+
 ### 0.6.8
 
 - Playlists can be reordered in the sidebar: drag one up or down (it swaps past the middle of the next
