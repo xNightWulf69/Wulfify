@@ -241,9 +241,13 @@ object Store {
 
     // Replaces every track of one source (a server or the phone) and keeps the "date added" of known tracks.
     fun replaceTracks(prefix: String, fresh: List<Track>) {
-        val old = tracks.filter { it.key.startsWith(prefix) }.associate { it.key to it.added }
+        val old = tracks.filter { it.key.startsWith(prefix) }.associateBy { it.key }
         val now = nowSecs()
-        val merged = fresh.map { t -> t.copy(added = old[t.key]?.takeIf { it > 0 } ?: now) }
+        val merged = fresh.map { t ->
+            val was = old[t.key]
+            // While Jellyfin reads a file again (after its details changed) it has no length for a moment.
+            t.copy(added = was?.added?.takeIf { it > 0 } ?: now, dur = if (t.dur > 0.5) t.dur else was?.dur ?: t.dur)
+        }
         val freshKeys = merged.map { it.key }.toSet()
         tracks = tracks.filterNot { it.key.startsWith(prefix) } + merged
         // Drop references to tracks that no longer exist on that source.

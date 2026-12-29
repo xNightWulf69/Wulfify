@@ -265,7 +265,8 @@ object PlayerWidget {
         rv.setViewVisibility(R.id.art, if (v.art) View.VISIBLE else View.GONE)
 
         rv.setImageViewResource(R.id.play_icon, if (s.playing) R.drawable.w_ic_pause else R.drawable.w_ic_play)
-        rv.setOnClickPendingIntent(R.id.btn_play, button(ctx, ACTION_PLAY, "play", 1, direct))
+        // "toggle" and not "play": the page looks at what the player is doing when the button is tapped.
+        rv.setOnClickPendingIntent(R.id.btn_play, button(ctx, ACTION_PLAY, "toggle", 1, direct))
         rv.setOnClickPendingIntent(R.id.btn_next, button(ctx, ACTION_NEXT, "next", 2, direct))
         rv.setOnClickPendingIntent(R.id.btn_prev, button(ctx, ACTION_PREV, "prev", 3, direct))
         rv.setViewVisibility(R.id.btn_prev, if (v.sides) View.VISIBLE else View.GONE)

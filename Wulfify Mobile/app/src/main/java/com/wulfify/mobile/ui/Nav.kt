@@ -28,6 +28,7 @@ object Nav {
     const val ARTISTS = 6
     const val WRAPPED = 7
     const val HEALTH = 8
+    const val ADD = 9
     var tab by mutableStateOf(HOME)
     var detail by mutableStateOf<Detail?>(null)
     var showNow by mutableStateOf(false)
@@ -40,5 +41,6 @@ object Nav {
     var addSongsTo by mutableStateOf<String?>(null) // playlist id
     var renameId by mutableStateOf<String?>(null)
     var newPlaylist by mutableStateOf(false)
+    var songInfo by mutableStateOf<SongInfoReq?>(null) // a song to download whose details are open (AddMusic.kt)
     var editTrack by mutableStateOf<Track?>(null) // song whose details are being edited
 }

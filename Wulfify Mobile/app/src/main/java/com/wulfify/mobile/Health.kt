@@ -47,7 +47,13 @@ object Health {
         dups.sortBy { it.title.lowercase() }
         val missing = ArrayList<Missing>()
         val broken = ArrayList<Track>()
+        // Songs that were just added on the server, which may still be reading them: judged at a later check.
+        // (Not when most of the library is new, right after adding a server.)
+        val now = System.currentTimeMillis() / 1000
+        val new = tracks.filter { it.isRemote && now - it.added < 30 * 60 }.map { it.key }.toSet()
+        val wait = new.size * 2 < tracks.size
         for (t in tracks) {
+            if (wait && t.key in new) continue
             if (t.dur <= 0.5) { broken.add(t); continue }
             val what = ArrayList<String>()
             if (t.title.isBlank()) what.add("title")

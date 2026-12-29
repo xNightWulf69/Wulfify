@@ -25,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -61,6 +62,7 @@ import com.wulfify.mobile.Downloads
 import com.wulfify.mobile.Engine
 import com.wulfify.mobile.Health
 import com.wulfify.mobile.JF
+import com.wulfify.mobile.Requests
 import com.wulfify.mobile.Stats
 import com.wulfify.mobile.Store
 import com.wulfify.mobile.Track
@@ -94,6 +96,7 @@ fun HomePage() {
         TopBar("Wulfify")
         LazyColumn(contentPadding = PaddingValues(bottom = 12.dp)) {
             item { Title(greeting, 26, Modifier.padding(start = 18.dp, top = 8.dp, bottom = 10.dp)) }
+            item { AddMusicRow() }
             items(tiles.chunked(2)) { row ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.forEach { t -> Box(Modifier.weight(1f)) { HomeTileView(t) } }
@@ -104,6 +107,24 @@ fun HomePage() {
             items(recent, key = { "r:" + it.key }) { t ->
                 TrackRow(t, false, onClick = { Engine.playList(recent, t) }, onLong = { Nav.menu = TrackMenuReq(t, null) }, onMenu = { Nav.menu = TrackMenuReq(t, null) })
             }
+        }
+    }
+}
+
+// The way to new songs: a bar above the tiles.
+@Composable
+private fun AddMusicRow() {
+    val n = Requests.open.size
+    androidx.compose.runtime.LaunchedEffect(Unit) { Requests.load() }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp).glass(18.dp).clickable { Nav.tab = Nav.ADD }.padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.Add, null, tint = ACCENT, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Add music", color = TEXT, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Muted(if (n > 0) "$n on the way" else "Search YouTube or bring in a Spotify playlist")
         }
     }
 }

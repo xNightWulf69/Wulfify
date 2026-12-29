@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wulfify.mobile.Browse
 import com.wulfify.mobile.Downloads
+import com.wulfify.mobile.SearchQuery
 import com.wulfify.mobile.Engine
 import com.wulfify.mobile.JF
 import com.wulfify.mobile.Store
@@ -75,7 +76,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.wulfify.mobile.Sync
 
-private val SHEET = Color(22, 22, 26)
+internal val SHEET = Color(22, 22, 26)
 
 @Composable
 private fun MenuItem(icon: ImageVector?, text: String, tint: Color = TEXT, content: @Composable (() -> Unit)? = null, onClick: () -> Unit) {
@@ -179,7 +180,7 @@ fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () ->
 }
 
 @Composable
-private fun EditField(label: String, value: String, onChange: (String) -> Unit) {
+internal fun EditField(label: String, value: String, onChange: (String) -> Unit) {
     TextField(
         value, onChange, Modifier.fillMaxWidth().padding(vertical = 4.dp), singleLine = true, label = { Text(label) },
         colors = TextFieldDefaults.colors(focusedContainerColor = CONTROLS, unfocusedContainerColor = CONTROLS),
@@ -268,8 +269,8 @@ fun AddSongsSheet() {
     val p = Store.playlist(id)
     val have = p?.keys?.toSet() ?: emptySet()
     val list = remember(q, Store.tracks, have) {
-        val s = q.trim().lowercase()
-        Store.tracks.filter { it.key !in have && (s.isEmpty() || it.title.lowercase().contains(s) || it.artist.lowercase().contains(s)) }.take(200)
+        val typed = SearchQuery(q)
+        Store.tracks.filter { it.key !in have && typed.matches(it.title, it.artist, it.album, it.albumArtist) }.take(200)
     }
     ModalBottomSheet({ Nav.addSongsTo = null }, sheetState = state, containerColor = SHEET) {
         Column(Modifier.navigationBarsPadding()) {

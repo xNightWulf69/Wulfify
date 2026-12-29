@@ -109,6 +109,7 @@ fun MainScreen() {
                                 Nav.ARTISTS -> ArtistsPage()
                                 Nav.WRAPPED -> WrappedPage()
                                 Nav.HEALTH -> HealthPage()
+                                Nav.ADD -> AddMusicPage()
                                 else -> PlaylistsPage()
                             }
                         }
@@ -130,6 +131,7 @@ fun MainScreen() {
             DevicesSheet()
             PlaylistDialogs()
             EditDetailsDialog()
+            SongInfoSheet()
 
             Engine.toastMsg?.let { m ->
                 Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 150.dp, start = 24.dp, end = 24.dp)) {

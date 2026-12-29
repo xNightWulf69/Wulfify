@@ -619,6 +619,7 @@ object PlaylistSync {
         val prefs = runCatching { JF.sharedPrefs(s) }.getOrNull() ?: return
         runCatching { PlaySync.run(s, prefs) }
         runCatching { OwnLyrics.run(s, prefs) }
+        Requests.checkSoon()
         prefs.optString("pl|order").takeIf { it.isNotEmpty() }?.let { o -> Store.scope.launch { Store.applyPlaylistOrder(o) } }
         val pcId = prefs.optString("dc|client").trim()
         val pcKey = prefs.optString("dc|imgbb").trim()

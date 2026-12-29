@@ -187,7 +187,7 @@ private fun SectionList() {
 private fun PlaybackTab() {
     val s = Store.settings
     SCard("Between songs") {
-        SwitchRow("Skip silence", "Skips silent parts, including the quiet end, so the next song starts sooner.", s.skipSilence) { v ->
+        SwitchRow("Skip silence", "Skips the silent start and end of songs, and long gaps. Quiet music is left alone.", s.skipSilence) { v ->
             Store.updateSettings { it.copy(skipSilence = v) }
         }
         Line()

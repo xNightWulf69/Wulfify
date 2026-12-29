@@ -133,7 +133,7 @@ object Engine {
     // A player for this phone. Only the main player takes audio focus: the one fading out during a
     // crossfade gives it up, or the new song taking focus would pause it.
     private fun newPlayer(main: Boolean): ExoPlayer {
-        val p = ExoPlayer.Builder(app)
+        val p = ExoPlayer.Builder(app, MusicRenderers(app))
             .setAudioAttributes(musicAttrs, main)
             .setHandleAudioBecomingNoisy(true)
             .build()

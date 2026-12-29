@@ -250,6 +250,9 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
   network error). If the server stays away, a downloaded song plays or playback stops on this song, paused.
   Broken songs are skipped at most twice in a row. Before, one failed stream after a long pause ran through
   the whole list.
+- Skip silence (MusicRenderers.kt) only cuts what can't be heard. ExoPlayer's own settings are for speech and cut
+  pieces out of slow fades, which sounded sped up.
+- Widget: the play button also pauses again (it always asked to play).
 - Widget: state changes are passed on from the start of the process (WulfifyApp.deliverStateChanges), so it
   follows playback started from the widget itself. It is also redrawn when the screen comes on, when the app
   is left, once a minute while playing, and every half hour by Android.
@@ -257,5 +260,11 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
 - Your own lyrics (OwnLyrics.kt): load a .lrc / .txt file or paste, from the gear on the lyrics page. Shared
   with the desktop app through Jellyfin.
 - Settings: a list of sections, each a page of cards.
+- Search (SearchQuery.kt): "--name" leaves songs out, as in "love --Taylor Swift". Same rules as on the desktop.
+- Add music (Home): search YouTube or bring in a Spotify playlist (link or CSV); Wulfify on the PC downloads what is
+  picked. ui/AddMusic.kt is the page, MusicFinder.kt searches YouTube and reads playlists, SongMatch.kt has the
+  desktop app's matching rules (keep the two alike), PlaylistImport.kt is the open playlist, and Requests.kt sends
+  the picked songs through Jellyfin and follows how the PC is doing.
+- Library health no longer lists songs the server is still reading as "won't play".
 - Smaller buttons (Pill): the text's line height is set, so the padding is what you see. Filters and tabs use
   small = true.

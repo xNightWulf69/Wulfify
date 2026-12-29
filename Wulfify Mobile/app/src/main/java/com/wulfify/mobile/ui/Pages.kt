@@ -45,6 +45,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
 import com.wulfify.mobile.Downloads
+import com.wulfify.mobile.SearchQuery
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
@@ -291,19 +292,19 @@ private fun PlaylistRow(name: String, sub: String, art: Any?, liked: Boolean, tr
 fun SearchPage() {
     var q by rememberSaveable { mutableStateOf("") }
     val query = q.trim().lowercase()
+    val typed = remember(query) { SearchQuery(query) }
     val data = Browse.data()
     val images = Store.artistImages
     var dlOnly by rememberSaveable { mutableStateOf(false) }
     val downloadedKeys = Store.downloaded
     val tracks = remember(query, Store.tracks, dlOnly, downloadedKeys) {
-        if (query.isEmpty()) emptyList() else Store.tracks.filter {
-            (!dlOnly || it.key in downloadedKeys) &&
-                (it.title.lowercase().contains(query) || it.artist.lowercase().contains(query) || it.album.lowercase().contains(query))
-        }.take(80)
+        if (typed.isEmpty) emptyList() else Store.tracks.filter {
+            (!dlOnly || it.key in downloadedKeys) && typed.matches(it.title, it.artist, it.album, it.albumArtist)
+        }.let { if (typed.not.isEmpty()) it else it.take(80) } // "everything except ..." is meant to be long
     }
-    val playlists = if (query.isEmpty()) emptyList() else Store.playlists.filter { it.name.lowercase().contains(query) }.take(10)
-    val artists = if (query.isEmpty()) emptyList() else data.artists.filter { it.name.lowercase().contains(query) }.take(10)
-    val albums = if (query.isEmpty()) emptyList() else data.albums.filter { it.name.lowercase().contains(query) }.take(10)
+    val playlists = if (typed.find.isEmpty()) emptyList() else Store.playlists.filter { typed.matches(it.name) }.take(10)
+    val artists = if (typed.find.isEmpty()) emptyList() else data.artists.filter { typed.matches(it.name) }.take(10)
+    val albums = if (typed.find.isEmpty()) emptyList() else data.albums.filter { it.name.lowercase().contains(typed.find) && !typed.hides(it.name, it.artist) }.take(10)
     Column(Modifier.fillMaxSize()) {
         TopBar("Search")
         Row(Modifier.fillMaxWidth().padding(14.dp).glass(26.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -321,7 +322,7 @@ fun SearchPage() {
             Pill("Downloaded only", if (dlOnly) WulfIcons.Downloaded else WulfIcons.Download, active = dlOnly, small = true) { dlOnly = !dlOnly }
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 12.dp)) {
-            if (query.isNotEmpty() && tracks.isEmpty() && artists.isEmpty() && albums.isEmpty() && playlists.isEmpty()) item { EmptyNote("No results") }
+            if (!typed.isEmpty && tracks.isEmpty() && artists.isEmpty() && albums.isEmpty() && playlists.isEmpty()) item { EmptyNote("No results") }
             if (playlists.isNotEmpty() && !dlOnly) {
                 item { Section("PLAYLISTS") }
                 items(playlists, key = { "p" + it.id }) { p ->

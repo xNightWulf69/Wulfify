@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wulfify.mobile.Downloads
+import com.wulfify.mobile.SearchQuery
 import com.wulfify.mobile.Engine
 import com.wulfify.mobile.Library
 import com.wulfify.mobile.Store
@@ -172,9 +173,8 @@ fun TrackListPage(
     val shown = remember(tracks, sortCol, asc, dlFilter, downloaded, query) {
         val d = when (dlFilter) { 1 -> tracks.filter { it.key in downloaded }; 2 -> tracks.filter { it.key !in downloaded }; else -> tracks }
         // Search in this list: title, artist or album.
-        val f = if (query.isEmpty()) d else d.filter {
-            it.title.lowercase().contains(query) || it.artist.lowercase().contains(query) || it.album.lowercase().contains(query)
-        }
+        val typed = SearchQuery(query)
+        val f = if (typed.isEmpty) d else d.filter { typed.matches(it.title, it.artist, it.album, it.albumArtist) }
         sortTracks(f, sortCol, asc)
     }
     // Re-sorting the list that is playing changes what comes next (with shuffle off).
