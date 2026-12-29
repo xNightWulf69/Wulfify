@@ -25,6 +25,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub island: bool,
     pub music_root: String,
+    pub yt_login: String,
+    pub phone_downloads: bool,
     // Island show/hide hotkey: index into hotkey::CHOICES (0 = off)
     pub island_hotkey: usize,
     // Keep the island over fullscreen and borderless games / apps instead of hiding it
@@ -69,7 +71,7 @@ impl Default for Settings {
             skip_silence: false, crossfade: false, crossfade_secs: 6.0,
             normalize: true, target_lufs: -14.0,
             no_split: "Tyler, The Creator".to_string(),
-            close_to_tray: false, island: true, music_root: "D:\\Music".to_string(), island_hotkey: 1,
+            close_to_tray: false, island: true, music_root: "D:\\Music".to_string(), yt_login: String::new(), phone_downloads: true, island_hotkey: 1,
             island_over_fullscreen: false,
             island_x: 0.5, island_bottom: false, island_over_taskbar: false,
             flow_bg: false,

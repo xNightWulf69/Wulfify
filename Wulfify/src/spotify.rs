@@ -7,12 +7,18 @@
 // 3. Approved songs download into a folder of their own (<app data>\waiting), not into the library.
 // 4. There their details are checked or changed. Saving moves the song into the music folder, and from then
 //    on it is in All tracks, Albums and Artists like any other.
+//
+// import_state.rs keeps all this across restarts and clears it when the playlist is finished.
 
 use super::*;
 use crate::spotlink::{self, Have, Key, Want};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[path = "import_state.rs"]
+mod import_state;
+pub use import_state::Resumed;
 
 const AMBER: egui::Color32 = egui::Color32::from_rgb(255, 196, 110);
 const RED: egui::Color32 = egui::Color32::from_rgb(255, 130, 130);
@@ -77,8 +83,9 @@ pub struct Compared { name: String, cut: bool, repeats: usize, songs: Vec<(Want,
 pub struct WaitSong {
     path: PathBuf,
     meta: Meta,
-    img: Option<egui::ColorImage>,
+    // Its cover is only read and kept while its row is on screen.
     tex: Option<egui::TextureHandle>,
+    asked: bool,
 }
 
 // What the details window is open for: a downloaded song, or one that is still to be downloaded.
@@ -109,6 +116,15 @@ pub struct Spot {
     again: String,
     waiting: Vec<WaitSong>,
     waiting_read: bool,
+    // The waiting folder has been read, and downloads that are on their way from there into the list.
+    waiting_ready: bool,
+    arriving: usize,
+    // For import_state.rs: when to write the import down, and how often it was.
+    save_at: Option<Instant>,
+    save_seq: u64,
+    resume_tried: bool,
+    page_seen: bool,
+    done_note: String,
     edit: Option<WaitEdit>,
     // Songs being moved into the music folder, and what came of the ones before them.
     saving: HashSet<PathBuf>,
@@ -132,7 +148,7 @@ struct Mine {
 
 struct MySong { title: String, sub: String, cover: Option<PathBuf>, dur: f64, waiting: bool }
 
-enum Act { Approve(usize), ApproveAll, Edit(usize), Deny(usize), Undo(usize), HaveIt(usize), More(usize), Listen(String), Use(usize, usize), Search(usize, String) }
+enum Act { Approve(usize), ApproveAll, RetryAll, Edit(usize), Deny(usize), Undo(usize), HaveIt(usize), More(usize), Listen(String), Use(usize, usize), Search(usize, String) }
 enum WaitAct { Save(PathBuf), SaveAll, Edit(PathBuf), Remove(PathBuf) }
 
 pub fn waiting_dir() -> PathBuf { data_dir().join("waiting") }
@@ -153,9 +169,10 @@ fn embedded_cover(path: &Path) -> Option<Vec<u8>> {
 fn read_waiting(path: PathBuf) -> Option<WaitSong> {
     use lofty::file::TaggedFileExt;
     use lofty::tag::{Accessor, ItemKey};
+    // Cut off half way (Wulfify or the PC went down): no use, and it is downloaded again.
+    if !import_state::whole_file(&path) { let _ = std::fs::remove_file(&path); return None; }
     let tf = lofty::read_from_path(&path).ok()?;
     let mut meta = Meta { title: String::new(), artist: String::new(), album: String::new(), album_artist: String::new(), year: String::new(), track: String::new(), cover: CoverChoice::Thumbnail, sponsorblock: false };
-    let mut img = None;
     if let Some(t) = tf.primary_tag().or_else(|| tf.first_tag()) {
         meta.title = t.title().map(|x| x.to_string()).unwrap_or_default();
         meta.artist = t.artist().map(|x| x.to_string()).unwrap_or_default();
@@ -163,12 +180,13 @@ fn read_waiting(path: PathBuf) -> Option<WaitSong> {
         meta.album_artist = t.get_string(&ItemKey::AlbumArtist).unwrap_or("").to_string();
         meta.year = t.year().map(|x| x.to_string()).unwrap_or_default();
         meta.track = t.track().map(|x| x.to_string()).unwrap_or_default();
-        img = t.pictures().first().and_then(|p| image::load_from_memory(p.data()).ok()).map(|i| {
-            let r = i.thumbnail(128, 128).to_rgba8();
-            egui::ColorImage::from_rgba_unmultiplied([r.width() as usize, r.height() as usize], r.as_raw())
-        });
     }
-    Some(WaitSong { path, meta, img, tex: None })
+    Some(WaitSong { path, meta, tex: None, asked: false })
+}
+
+fn waiting_cover(path: &Path) -> Option<egui::ColorImage> {
+    let r = image::load_from_memory(&embedded_cover(path)?).ok()?.thumbnail(128, 128).to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([r.width() as usize, r.height() as usize], r.as_raw()))
 }
 
 // Looks a song up: YouTube Music first (studio versions), the rest of YouTube when that has nothing.
@@ -249,26 +267,58 @@ impl WulfifyApp {
             for f in files {
                 if let Some(s) = read_waiting(f) { if tx.send(YtMsg::WaitSong(s)).is_err() { return; } ctx.request_repaint(); }
             }
+            let _ = tx.send(YtMsg::WaitRead(true));
+            ctx.request_repaint();
         });
     }
 
-    pub(super) fn on_wait_song(&mut self, mut s: WaitSong) {
-        if let Some(i) = s.img.take() { s.tex = Some(self.yt.ctx.load_texture(format!("wait_{}", s.path.display()), i, egui::TextureOptions::LINEAR)); }
+    pub(super) fn on_wait_song(&mut self, s: WaitSong) {
         match self.yt.spot.waiting.iter_mut().find(|w| w.path == s.path) {
             Some(w) => *w = s,
             None => self.yt.spot.waiting.push(s),
         }
     }
 
+    // The whole waiting folder was read (`all`), or one song that just arrived in it.
+    pub(super) fn on_wait_read(&mut self, all: bool) {
+        if all {
+            self.yt.spot.waiting_ready = true;
+            // Closed right after the last song was saved: nothing is left of the import to go on with.
+            if !self.yt_view { self.drop_finished_import(); }
+        } else { self.yt.spot.arriving = self.yt.spot.arriving.saturating_sub(1); }
+    }
+
+    // Reads the covers of these waiting songs in the background.
+    fn ask_wait_covers(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() { return; }
+        let (tx, ctx) = (self.yt.tx.clone(), self.yt.ctx.clone());
+        std::thread::spawn(move || for p in paths {
+            let c = waiting_cover(&p);
+            if tx.send(YtMsg::WaitCover(p, c)).is_err() { return; }
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn on_wait_cover(&mut self, path: PathBuf, img: Option<egui::ColorImage>) {
+        if !self.yt_view { return; }
+        let ctx = self.yt.ctx.clone();
+        if let (Some(w), Some(i)) = (self.yt.spot.waiting.iter_mut().find(|w| w.path == path && w.asked), img) {
+            w.tex = Some(ctx.load_texture(format!("wait_{}", path.display()), i, egui::TextureOptions::LINEAR));
+        }
+    }
+
     // An approved song has arrived in the waiting folder.
     pub(super) fn on_waiting_done(&mut self, id: u64, path: PathBuf) {
-        if let Some(it) = self.yt.spot.items.iter_mut().find(|i| matches!(i.st, St::Getting(j) if j == id)) { it.st = St::Saved; }
+        if let Some(it) = self.yt.spot.items.iter_mut().find(|i| matches!(i.st, St::Getting(j) if j == id)) { it.st = St::Saved; it.trim(); }
+        self.yt.spot.arriving += 1;
+        self.import_changed(2000);
         let (tx, ctx) = (self.yt.tx.clone(), self.yt.ctx.clone());
-        std::thread::spawn(move || { if let Some(s) = read_waiting(path) { let _ = tx.send(YtMsg::WaitSong(s)); ctx.request_repaint(); } });
+        std::thread::spawn(move || { if let Some(s) = read_waiting(path) { let _ = tx.send(YtMsg::WaitSong(s)); } let _ = tx.send(YtMsg::WaitRead(false)); ctx.request_repaint(); });
     }
 
     // Returns true when the failed download belongs to an import (it is shown on its row).
     pub(super) fn on_import_failed(&mut self, id: u64, e: &str) -> bool {
+        self.import_changed(2000);
         match self.yt.spot.items.iter_mut().find(|i| matches!(i.st, St::Getting(j) if j == id)) {
             Some(it) => { it.st = St::Failed(e.to_string()); true }
             None => false,
@@ -294,10 +344,18 @@ impl WulfifyApp {
     fn compare_in_background(&mut self, read: impl FnOnce() -> Result<spotlink::List, String> + Send + 'static) {
         self.yt.spot.loading = true;
         self.yt.spot.error.clear();
+        self.yt.spot.done_note.clear();
+        // Right after the start the waiting songs may not have been read yet.
+        let read_folder = !self.yt.spot.waiting_ready;
         let mut lib: Vec<(String, String, f64)> = self.library.tracks.iter().map(|t| (t.title.clone(), t.artist.clone(), t.duration_secs)).collect();
         lib.extend(self.yt.spot.waiting.iter().map(|w| (w.meta.title.clone(), w.meta.artist.clone(), 0.0)));
         let (tx, ctx) = (self.yt.tx.clone(), self.yt.ctx.clone());
         std::thread::spawn(move || {
+            if read_folder {
+                for e in std::fs::read_dir(waiting_dir()).into_iter().flatten().flatten().filter(|e| e.path().extension().map_or(false, |x| x == "m4a")) {
+                    if let Some(w) = read_waiting(e.path()) { lib.push((w.meta.title, w.meta.artist, 0.0)); }
+                }
+            }
             let r = read().map(|list| {
                 let keys: Vec<Key> = lib.iter().map(|(t, a, d)| Key::new(t, a, *d)).collect();
                 let mut seen: Vec<Key> = Vec::new();
@@ -330,20 +388,34 @@ impl WulfifyApp {
     pub(super) fn on_spot_list(&mut self, r: Result<Compared, String>) {
         self.yt.spot.loading = false;
         let list = match r { Ok(l) => l, Err(e) => { self.yt.spot.error = e; return } };
-        let gen = self.yt.spot.gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut todo: VecDeque<(usize, Want)> = VecDeque::new();
         let s = &mut self.yt.spot;
-        s.items = list.songs.into_iter().enumerate().map(|(i, (want, have, like))| {
-            if have != Have::Yes { todo.push_back((i, want.clone())); }
+        // Songs that are downloading for the list before this one go on, also when they are in both.
+        let mut busy: Vec<Item> = std::mem::take(&mut s.items).into_iter().filter(|i| matches!(i.st, St::Getting(_))).collect();
+        s.items = list.songs.into_iter().map(|(want, have, like)| {
+            if !busy.is_empty() {
+                let k = Key::of(&want);
+                if let Some(at) = busy.iter().position(|b| spotlink::have(&k, &b.key) == Have::Yes) { return busy.swap_remove(at); }
+            }
             // The names come from Spotify; album and year are filled in from YouTube Music where it knows them.
             let meta = Meta { title: want.title.clone(), artist: want.artist.clone(), album: want.album.clone(), album_artist: String::new(), year: String::new(), track: String::new(), cover: CoverChoice::Thumbnail, sponsorblock: true };
             Item { key: Key::of(&want), want, meta, edited: false, st: if have == Have::Yes { St::Owned } else { St::Searching }, hits: Vec::new(), pick: 0, doubt: String::new(), maybe: if have == Have::Maybe { like } else { String::new() } }
         }).collect();
+        s.items.append(&mut busy);
         s.name = list.name;
         s.cut = list.cut;
         s.repeats = list.repeats;
         s.more = None;
         s.tab = Tab::Ready;
+        self.look_for_songs();
+        self.import_changed(300);
+    }
+
+    // Looks up every song that has not been yet.
+    fn look_for_songs(&mut self) {
+        let s = &mut self.yt.spot;
+        let gen = s.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let todo: VecDeque<(usize, Want)> = s.items.iter().enumerate().filter(|(_, i)| matches!(i.st, St::Searching)).map(|(k, i)| (k, i.want.clone())).collect();
+        if todo.is_empty() { return; }
         // A few at a time: quick, without YouTube taking it for a robot.
         let todo = Arc::new(Mutex::new(todo));
         for _ in 0..3 {
@@ -352,7 +424,13 @@ impl WulfifyApp {
                 if now.load(Ordering::SeqCst) != gen { return; }
                 let next = todo.lock().ok().and_then(|mut q| q.pop_front());
                 let Some((i, w)) = next else { return };
-                let r = look_up(&Key::of(&w), &query_for(&w), simple_query(&w));
+                let r = loop {
+                    let r = look_up(&Key::of(&w), &query_for(&w), simple_query(&w));
+                    // No internet is not the same as not found: wait for it.
+                    if r.is_ok() || online() { break r; }
+                    std::thread::sleep(Duration::from_secs(15));
+                    if now.load(Ordering::SeqCst) != gen { return; }
+                };
                 if tx.send(YtMsg::SpotHits(gen, i, r)).is_err() { return; }
                 ctx.request_repaint();
             });
@@ -367,6 +445,7 @@ impl WulfifyApp {
             Ok(h) => { it.hits = h; it.choose(0); it.st = St::Found; }
             Err(e) => it.st = St::Missing(if e == "No results." { "Nothing found on YouTube".into() } else { e }),
         }
+        self.import_changed(8000);
     }
 
     fn search_one(&mut self, i: usize, query: String) {
@@ -385,10 +464,15 @@ impl WulfifyApp {
         let Some(hit) = it.hits.get(it.pick).cloned() else { return };
         it.st = St::Getting(id);
         let meta = it.meta.clone();
+        // Used when YouTube keeps this one behind an age check. An explicit song is only replaced by another
+        // explicit one: YouTube Music gives the censored version the same title.
+        let others = it.hits.iter().filter(|h| h.id != hit.id && (h.explicit || !hit.explicit) && spotlink::same_sound(&it.want, &h.title, &h.channel, h.duration)).map(|h| h.id.clone()).collect();
+        let want = Some(it.want.clone());
         self.yt.next_id += 1;
         self.yt.jobs.push(JobView { id, title: meta.title.clone(), pct: 0.0, stage: "Waiting" });
-        let _ = self.yt.job_tx.send(Job { id, video_id: hit.id, meta, root: PathBuf::new(), waiting: true });
+        let _ = self.yt.job_tx.send(Job { id, video_id: hit.id, meta, root: PathBuf::new(), waiting: true, phone: false, want, others, login: self.yt_login.clone() });
         if self.yt.spot.more == Some(i) { self.yt.spot.more = None; }
+        self.import_changed(300);
     }
 
     // Moves waiting songs into the music folder, one after the other in the background, and from there into
@@ -417,6 +501,8 @@ impl WulfifyApp {
                 let (_, on_server, _) = self.add_song_quiet(&dest, cover);
                 self.yt.spot.changed.push((dest, if on_server { "Modified" } else { "Created" }));
                 self.yt.spot.saved += 1;
+                // Many at once: written now and then, so closing half way loses nothing.
+                if self.yt.spot.saved % 20 == 0 { self.library.save(); }
             }
             Err(e) => self.yt.spot.save_err = e,
         }
@@ -434,6 +520,7 @@ impl WulfifyApp {
             let later = if server { ". New songs show up when Jellyfin adds them (usually within a minute or two)" } else { "" };
             self.toast(if err.is_empty() { format!("Saved {what}{later}") } else { format!("Saved {what}. {err}") });
         } else { self.toast(err); }
+        self.drop_finished_import();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -461,6 +548,7 @@ impl WulfifyApp {
         egui::ScrollArea::vertical().id_salt("spot_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.set_width(ui.available_width() - 14.0);
             if self.yt.spot.items.is_empty() && self.yt.spot.waiting.is_empty() {
+                if !self.yt.spot.done_note.is_empty() { ui.label(egui::RichText::new(&self.yt.spot.done_note).size(15.0).color(crate::theme::text())); ui.add_space(6.0); }
                 if !self.yt.spot.loading {
                     ui.label(egui::RichText::new("Wulfify finds the songs you don't have yet on YouTube. You approve or deny each one, and check its details before it joins your library. The playlist has to be public.").color(crate::theme::muted()));
                 }
@@ -469,10 +557,13 @@ impl WulfifyApp {
             self.import_lists(ui, &mut acts, &mut wacts);
         });
 
+        self.yt.spot.page_seen = true;
+        if !acts.is_empty() { self.import_changed(300); }
         for a in acts {
             match a {
                 Act::Approve(i) => self.approve(i),
                 Act::ApproveAll => { let l: Vec<usize> = (0..self.yt.spot.items.len()).filter(|i| self.yt.spot.items[*i].tab() == Tab::Ready).collect(); for i in l { self.approve(i); } }
+                Act::RetryAll => { let l: Vec<usize> = (0..self.yt.spot.items.len()).filter(|i| matches!(self.yt.spot.items[*i].st, St::Failed(_))).collect(); for i in l { self.approve(i); } }
                 Act::Edit(i) => if let Some(it) = self.yt.spot.items.get(i) { self.yt.spot.edit = Some(WaitEdit::new(For::Song(i), it.meta.clone())); },
                 Act::Deny(i) => self.set_state(i, St::Denied),
                 Act::HaveIt(i) => self.set_state(i, St::Owned),
@@ -595,7 +686,8 @@ impl WulfifyApp {
     }
 
     fn set_state(&mut self, i: usize, st: St) {
-        if let Some(it) = self.yt.spot.items.get_mut(i) { it.st = st; }
+        if let Some(it) = self.yt.spot.items.get_mut(i) { it.st = st; it.trim(); }
+        self.import_changed(300);
         if self.yt.spot.more == Some(i) { self.yt.spot.more = None; }
     }
 
@@ -640,6 +732,10 @@ impl WulfifyApp {
         };
         ui.horizontal(|ui| {
             if tab == Tab::Ready && ready > 1 && ui.add(cards::main_button(&format!("Download all {ready}"))).clicked() { acts.push(Act::ApproveAll); }
+            if tab == Tab::Check {
+                let failed = self.yt.spot.items.iter().filter(|i| matches!(i.st, St::Failed(_))).count();
+                if failed > 1 && ui.add(cards::main_button(&format!("Try {failed} failed again"))).clicked() { acts.push(Act::RetryAll); }
+            }
             if tab == Tab::Details {
                 let full = self.yt.spot.waiting.iter().filter(|w| !w.meta.album.trim().is_empty() && !self.yt.spot.saving.contains(&w.path)).count();
                 if full > 1 && ui.add(cards::main_button(&format!("Save all {full}"))).on_hover_text("Keeps the details as they are shown here. Songs without an album are left.").clicked() { wacts.push(WaitAct::SaveAll); }
@@ -657,9 +753,17 @@ impl WulfifyApp {
     }
 
     fn waiting_list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<WaitAct>) {
-        cards::card(ui, |ui| for w in &self.yt.spot.waiting {
+        let mut ask: Vec<PathBuf> = Vec::new();
+        // Rows a little outside the list keep their cover, so scrolling back and forth stays smooth.
+        let near = ui.clip_rect().expand(600.0);
+        let editing = match &self.yt.spot.edit { Some(WaitEdit { of: For::File(p), .. }) => Some(p.clone()), _ => None };
+        cards::card(ui, |ui| for w in &mut self.yt.spot.waiting {
             let (rect, inner) = song_row(ui);
-            if !ui.is_rect_visible(rect) { continue; }
+            if !ui.is_rect_visible(rect) {
+                if w.asked && !near.intersects(rect) && editing.as_ref() != Some(&w.path) { w.tex = None; w.asked = false; }
+                continue;
+            }
+            if !w.asked { w.asked = true; ask.push(w.path.clone()); }
             paint_cover(ui, rect, w.tex.as_ref());
             let has = !w.meta.album.trim().is_empty();
             let sub = if has { format!("{}  \u{b7}  {}{}", w.meta.artist, w.meta.album, if w.meta.year.is_empty() { String::new() } else { format!(" ({})", w.meta.year) }) } else { w.meta.artist.clone() };
@@ -672,6 +776,7 @@ impl WulfifyApp {
                 if crate::flat_icon_button(ui, "trash", 28.0).on_hover_text("Remove this download").clicked() { acts.push(WaitAct::Remove(w.path.clone())); }
             });
         });
+        self.ask_wait_covers(ask);
     }
 
     fn import_row(&mut self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Act>) {
@@ -697,7 +802,7 @@ impl WulfifyApp {
             }
             (St::Missing(e), _) => Some((e.lines().last().unwrap_or("").to_string(), AMBER)),
             (St::Failed(e), _) => Some((format!("Download failed: {}", e.lines().last().unwrap_or("")), RED)),
-            (St::Getting(id), _) => Some((self.yt.jobs.iter().find(|j| j.id == *id).map(|j| if j.pct > 0.0 { format!("{} {:.0} %", j.stage, j.pct * 100.0) } else { "Waiting its turn".into() }).unwrap_or_default(), muted)),
+            (St::Getting(id), _) => Some((self.yt.jobs.iter().find(|j| j.id == *id).map(|j| if j.stage == NO_NET { "Waiting for the internet".to_string() } else if j.pct > 0.0 { format!("{} {:.0} %", j.stage, j.pct * 100.0) } else { "Waiting its turn".into() }).unwrap_or_default(), muted)),
             _ => None,
         };
         let tab = it.tab();
@@ -749,7 +854,10 @@ impl WulfifyApp {
     }
 
     fn want_thumb(&mut self, id: &str) {
-        if self.yt.thumbs.contains_key(id) || !self.yt.thumb_req.insert(id.to_string()) { return; }
+        if self.yt.thumbs.contains_key(id) || self.yt.thumb_req.contains(id) { return; }
+        // Scrolling through hundreds of songs should not keep all their covers.
+        if self.yt.thumbs.len() > 150 { self.yt.thumbs = HashMap::new(); self.yt.thumb_req = HashSet::new(); }
+        self.yt.thumb_req.insert(id.to_string());
         let _ = self.yt.thumb_tx.send((self.yt.thumb_gen.load(Ordering::SeqCst), id.to_string()));
     }
 
@@ -772,6 +880,12 @@ impl WulfifyApp {
             if !matches!(e.meta.cover, CoverChoice::File(_)) {
                 e.meta.cover = match &e.folder_cover { Some(p) => CoverChoice::Folder(p.clone()), None => CoverChoice::Thumbnail };
             }
+        }
+        // Opened with "Save and next": its row may not be on screen.
+        if let For::File(p) = &e.of {
+            let mut ask = None;
+            if let Some(w) = self.yt.spot.waiting.iter_mut().find(|w| w.path == *p && !w.asked) { w.asked = true; ask = Some(w.path.clone()); }
+            self.ask_wait_covers(ask.into_iter().collect());
         }
         // A song that is still to be downloaded has nothing to move yet: its details are only kept.
         let file = match &e.of { For::File(p) => Some(p.clone()), For::Song(_) => None };
@@ -843,7 +957,7 @@ impl WulfifyApp {
         });
         if save {
             match e.of {
-                For::Song(i) => if let Some(it) = self.yt.spot.items.get_mut(i) { it.meta = e.meta; it.edited = true; },
+                For::Song(i) => if let Some(it) = self.yt.spot.items.get_mut(i) { it.meta = e.meta; it.edited = true; self.import_changed(300); },
                 For::File(p) => {
                     let at = self.yt.spot.waiting.iter().position(|w| w.path == p).unwrap_or(0);
                     if let Some(w) = self.yt.spot.waiting.get_mut(at) { w.meta = e.meta.clone(); }

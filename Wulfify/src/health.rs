@@ -85,7 +85,13 @@ pub fn scan(tracks: &[Track]) -> Scan {
 
     let mut missing = Vec::new();
     let mut broken = Vec::new();
+    // Songs that were just added on the server, which may still be reading them: judged at a later check.
+    // (Not when most of the library is new, right after adding a server.)
+    let now = crate::library::now_secs();
+    let new = |t: &Track| crate::server::is_remote(&t.path) && now - t.added < 30 * 60;
+    let wait = tracks.iter().filter(|t| new(t)).count() * 2 < tracks.len();
     for t in tracks {
+        if wait && new(t) { continue; }
         if t.duration_secs <= 0.5 { broken.push(t.path.clone()); continue; }
         let mut what = Vec::new();
         if t.title.trim().is_empty() { what.push("title"); }

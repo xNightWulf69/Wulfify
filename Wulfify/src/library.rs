@@ -150,11 +150,17 @@ impl Library {
     }
 
     pub fn replace_remote(&mut self, prefix: &str, new: Vec<Track>) -> usize {
-        let old: HashMap<PathBuf, i64> = self.tracks.iter().filter(|t| t.path.to_string_lossy().starts_with(prefix)).map(|t| (t.path.clone(), t.added)).collect();
+        let old: HashMap<PathBuf, (i64, f64)> = self.tracks.iter().filter(|t| t.path.to_string_lossy().starts_with(prefix)).map(|t| (t.path.clone(), (t.added, t.duration_secs))).collect();
         self.tracks.retain(|t| !t.path.to_string_lossy().starts_with(prefix));
         let now = now_secs();
         let n = new.len();
-        self.tracks.extend(new.into_iter().map(|mut t| { t.added = old.get(&t.path).copied().filter(|a| *a > 0).unwrap_or(now); t }));
+        self.tracks.extend(new.into_iter().map(|mut t| {
+            let (added, secs) = old.get(&t.path).copied().unwrap_or((0, 0.0));
+            t.added = if added > 0 { added } else { now };
+            // While Jellyfin reads a file again (after its details changed) it has no length for a moment.
+            if t.duration_secs <= 0.5 { t.duration_secs = secs; }
+            t
+        }));
         n
     }
 
@@ -292,21 +298,27 @@ impl Library {
         changed
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) { let _ = self.start_save(); }
+
+    // Waits until it is written: for when Wulfify is closing.
+    pub fn save_and_wait(&self) { if let Some(t) = self.start_save() { let _ = t.join(); } }
+
+    fn start_save(&self) -> Option<std::thread::JoinHandle<()>> {
         if let Some(path) = data_file() {
             if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
             let data = LibraryData { tracks: self.tracks.clone(), playlists: self.playlists.clone(), liked: self.liked.keys().cloned().collect(), liked_at: self.liked.clone() };
             // Serialise and write off the UI thread, compact JSON (smaller and faster).
             // Writes go to a temp file first so a crash cannot leave a half-written library.
-            std::thread::spawn(move || {
+            return Some(std::thread::spawn(move || {
                 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
                 let _g = LOCK.lock();
                 if let Ok(bytes) = serde_json::to_vec(&data) {
                     let tmp = path.with_extension("json.tmp");
                     if fs::write(&tmp, bytes).is_ok() { let _ = fs::rename(&tmp, &path); }
                 }
-            });
+            }));
         }
+        None
     }
 }
 

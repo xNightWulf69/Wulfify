@@ -5,7 +5,7 @@
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{CreatePolygonRgn, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, WINDING};
+    use windows_sys::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePolygonRgn, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY, WINDING};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, TerminateProcess};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -50,6 +50,48 @@ mod imp {
             }
             Some(sh - r.top)
         }
+    }
+
+    // One column of screen pixels, top to bottom (red, green, blue).
+    fn screen_column(x: i32, y: i32, n: i32) -> Option<Vec<[u8; 3]>> {
+        if n <= 0 { return None; }
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() { return None; }
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, 1, n);
+            let mut out = None;
+            if !dc.is_null() && !bmp.is_null() {
+                let old = SelectObject(dc, bmp);
+                let copied = BitBlt(dc, 0, 0, 1, n, screen, x, y, SRCCOPY) != 0;
+                SelectObject(dc, old);
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = 1;
+                info.bmiHeader.biHeight = -n; // top row first
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                let mut px = vec![[0u8; 4]; n as usize];
+                if copied && GetDIBits(dc, bmp, 0, n as u32, px.as_mut_ptr() as *mut _, &mut info, DIB_RGB_COLORS) == n {
+                    out = Some(px.iter().map(|p| [p[2], p[1], p[0]]).collect());
+                }
+            }
+            if !bmp.is_null() { DeleteObject(bmp); }
+            if !dc.is_null() { DeleteDC(dc); }
+            ReleaseDC(std::ptr::null_mut(), screen);
+            out
+        }
+    }
+
+    // What the taskbar looks like just left and right of the pill in it (`left`, `right`: pixels from the left
+    // of the island's window). Reading the screen can take a frame or two, so this is not for the UI thread.
+    pub fn taskbar_look(island: isize, left: i32, right: i32) -> Option<super::TaskbarLook> {
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        if island == 0 || unsafe { GetWindowRect(h(island), &mut r) } == 0 { return None; }
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let n = taskbar_height(r.left > sw / 2)?;
+        let col = |x: i32| if x >= 0 && x < sw { screen_column(x, sh - n, n) } else { None };
+        super::read_look(col(r.left + left), col(r.left + right))
     }
 
     // Keeps the island at its place on the primary monitor, above other windows. `x`: 0 = left .. 1 = right.
@@ -247,7 +289,7 @@ mod imp {
     use std::sync::OnceLock;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows_sys::Win32::Graphics::Gdi::CreateBitmap;
     use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, TaskbarList, THUMBBUTTON, THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP};
 
@@ -420,6 +462,7 @@ mod imp {
     pub fn find_window(_title: &str) -> isize { 0 }
     pub fn style_island(_hwnd: isize) {}
     pub fn taskbar_height(_left_side: bool) -> Option<i32> { None }
+    pub fn taskbar_look(_island: isize, _left: i32, _right: i32) -> Option<super::TaskbarLook> { None }
     pub fn place_island(_hwnd: isize, _x: f32, _bottom: bool) {}
     pub fn set_shown(_hwnd: isize, _show: bool) -> bool { false }
     pub fn set_outline(_hwnd: isize, _pts: &[(i32, i32)]) {}
@@ -441,6 +484,29 @@ mod imp {
 }
 
 pub use imp::*;
+
+// The taskbar around the island. `edge`: rows at its top that belong to its lighter border line.
+// `colors`: top left, top right, bottom left, bottom right.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TaskbarLook { pub edge: i32, pub colors: [[u8; 3]; 4] }
+
+// From a column of the taskbar's pixels on either side of the island (one may be off the screen).
+#[allow(dead_code)]
+fn read_look(left: Option<Vec<[u8; 3]>>, right: Option<Vec<[u8; 3]>>) -> Option<TaskbarLook> {
+    // Buttons and icons stay clear of the outer rows, so these show the bare taskbar.
+    let one = |c: &Vec<[u8; 3]>| {
+        let n = c.len();
+        if n < 24 { return None; }
+        let at = n / 16;
+        let (top, bottom) = (c[at], c[n - 1 - n / 24]);
+        let far = |p: &[u8; 3]| p.iter().zip(&top).map(|(a, b)| (*a as i32 - *b as i32).abs()).sum::<i32>() > 9;
+        let edge = c[..at].iter().rposition(far).map_or(0, |i| i as i32 + 1);
+        Some((edge, top, bottom))
+    };
+    let (l, r) = (left.as_ref().and_then(one), right.as_ref().and_then(one));
+    let (l, r) = (l.or(r)?, r.or(l)?);
+    Some(TaskbarLook { edge: l.0.min(r.0), colors: [l.1, r.1, l.2, r.2] })
+}
 
 // Window handle of the main window, read from eframe at startup.
 pub fn root_hwnd(cc: &eframe::CreationContext<'_>) -> isize {

@@ -511,7 +511,10 @@ pub enum PlaylistMsg {
     Remote { server_id: String, playlists: Vec<RemotePlaylist> },
     Favorites { server_id: String, ids: Vec<String> },
     // Lyric offsets (and dc|phone), plus the shared playlist order ("pl|order": time, then one key per line).
-    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)>, lyr: HashMap<String, i64> },
+    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)>, lyr: HashMap<String, i64>, phones: Vec<(String, i64)> },
+    // Songs picked on a phone (phone.rs): whether this PC may download them (None = no answer), and a list.
+    PhoneHost { ok: Option<bool>, other: String },
+    Phone { dev: String, at: i64, body: String },
     // Lyrics added by hand on another device.
     Lyrics { key: String, at: i64, body: String },
     // Another device's plays for one year (for Your Wrapped).
@@ -541,6 +544,9 @@ pub enum PlaylistOp {
     // Lyrics added by hand (ownlyrics.rs).
     PushLyrics { key: String, at: i64, body: String },
     PullLyrics { key: String, at: i64 },
+    // phone.rs
+    PhoneStatus { me: String, name: String, songs: Value },
+    PullPhone { dev: String, at: i64 },
     Fav { item: String, on: bool },
     Create { name: String, items: Vec<String> },
     Add { key: PlKey, items: Vec<String> },
@@ -572,6 +578,26 @@ pub fn jf_scan(mut s: Server, updates: Vec<(String, &'static str)>, full: bool) 
         if r.is_ok() && !full { return Ok(()); }
     }
     jf_send(&mut s, &|s| jf_req(s, "POST", "/Library/Refresh").call()).map(|_| ())
+}
+
+// Scans the music libraries right now. The quick update in jf_scan names the exact files, but Jellyfin sits
+// on those for a minute (its LibraryMonitorDelay) before it looks. It is still sent, as a second chance.
+pub fn jf_scan_music(mut s: Server, updates: Vec<(String, &'static str)>) -> Result<(), String> {
+    let list = jf_send(&mut s, &|s| jf_req(s, "GET", "/Library/VirtualFolders").call()).and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()));
+    let mut started = false;
+    for id in music_folders(&list.unwrap_or_default()) {
+        let path = format!("/Items/{id}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default&ReplaceAllMetadata=false&ReplaceAllImages=false");
+        started |= jf_send(&mut s, &|s| jf_req(s, "POST", &path).call()).is_ok();
+    }
+    if started && updates.is_empty() { return Ok(()); }
+    let full = !started && updates.is_empty();
+    jf_scan(s, updates, full)
+}
+
+fn music_folders(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten()
+        .filter(|f| gstr(f, "CollectionType").eq_ignore_ascii_case("music"))
+        .map(|f| gstr(f, "ItemId")).filter(|id| !id.is_empty()).collect()
 }
 
 // Makes Jellyfin read a song's tags (and cover) from its file again, replacing what it had stored.
@@ -739,7 +765,7 @@ fn jf_offsets_doc(s: &mut Server) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-type Shared = (HashMap<String, f64>, Option<String>, Vec<(String, String)>, HashMap<String, i64>);
+type Shared = (HashMap<String, f64>, Option<String>, Vec<(String, String)>, HashMap<String, i64>, Vec<(String, i64)>);
 
 fn jf_offsets(s: &mut Server) -> Result<Shared, String> {
     let doc = jf_offsets_doc(s)?;
@@ -757,7 +783,11 @@ fn jf_offsets(s: &mut Server) -> Result<Shared, String> {
         }
     }
     let lyr = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(crate::ownlyrics::index).unwrap_or_default();
-    Ok((out, order, devs, lyr))
+    // Phones with songs to download: "dq|<device>" -> when that list last changed.
+    let phones = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(|m| {
+        m.iter().filter_map(|(k, v)| Some((k.strip_prefix("dq|")?.to_string(), v.as_str()?.trim().parse().ok()?))).collect()
+    }).unwrap_or_default();
+    Ok((out, order, devs, lyr, phones))
 }
 
 fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
@@ -808,6 +838,33 @@ fn jf_set_pref(s: &mut Server, key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+const PHONE_STATUS: &str = "wulfify-dls";
+// A PC that has not been heard from for this long has made way (it reports every 5 minutes).
+const PHONE_HOST_MS: i64 = 12 * 60 * 1000;
+
+// The other PC that is downloading for the phone, if there is one: (id, name).
+fn phone_host(body: &str, me: &str, now: i64) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let (host, at) = (gstr(&v, "host"), v.get("at").and_then(|x| x.as_i64()).unwrap_or(0));
+    if host.is_empty() || host == me || now - at > PHONE_HOST_MS { return None; }
+    Some((host, gstr(&v, "name")))
+}
+
+// Reports how the phone's songs are doing. Some(name) when another PC is already doing the downloading.
+fn phone_status(s: &mut Server, me: &str, name: &str, songs: Value) -> Result<Option<String>, String> {
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let old = jf_get_text(s, PHONE_STATUS)?;
+    if let Some((_, other)) = phone_host(&old, me, now()) { return Ok(Some(other)); }
+    let mine = serde_json::from_str::<Value>(&old).map_or(false, |v| gstr(&v, "host") == me);
+    jf_put_text(s, PHONE_STATUS, &serde_json::json!({ "v": 1, "host": me, "name": name, "at": now(), "songs": songs }).to_string())?;
+    if !mine {
+        // Two PCs may have taken this at the same moment: the last one to write has it.
+        thread::sleep(std::time::Duration::from_secs(2));
+        if let Some((_, other)) = phone_host(&jf_get_text(s, PHONE_STATUS)?, me, now()) { return Ok(Some(other)); }
+    }
+    Ok(None)
+}
+
 fn resolve_pl(key: &PlKey, created: &HashMap<String, String>) -> Result<String, String> {
     if !key.remote_id.is_empty() {
         return Ok(key.remote_id.clone());
@@ -823,10 +880,10 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
             }
-            if let Ok((map, order, devs, lyr)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr }); }
+            if let Ok((map, order, devs, lyr, phones)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones }); }
         }
         PlaylistOp::PullOffsets => {
-            if let Ok((map, order, devs, lyr)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr }); }
+            if let Ok((map, order, devs, lyr, phones)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones }); }
         }
         PlaylistOp::PushOffset { key, val } => { jf_set_offset(s, &key, val)?; }
         PlaylistOp::PushPref { key, val } => { jf_set_pref(s, &key, &val)?; }
@@ -845,6 +902,17 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
         PlaylistOp::PullLyrics { key, at } => {
             let body = jf_get_text(s, &crate::ownlyrics::doc_id(&key))?;
             let _ = tx.send(PlaylistMsg::Lyrics { key, at, body });
+        }
+        PlaylistOp::PhoneStatus { me, name, songs } => {
+            let r = phone_status(s, &me, &name, songs);
+            let _ = tx.send(match r {
+                Ok(other) => PlaylistMsg::PhoneHost { ok: Some(other.is_none()), other: other.unwrap_or_default() },
+                Err(_) => PlaylistMsg::PhoneHost { ok: None, other: String::new() },
+            });
+        }
+        PlaylistOp::PullPhone { dev, at } => {
+            // Not reached: it is asked for again the next time the preferences are read.
+            if let Ok(body) = jf_get_text(s, &format!("wulfify-dlq-{dev}")) { let _ = tx.send(PlaylistMsg::Phone { dev, at, body }); }
         }
         PlaylistOp::RefreshFavs => {
             if let Ok(ids) = jf_favorites(s) {
@@ -955,7 +1023,7 @@ pub fn spawn_playlist_worker(rx: Receiver<(Server, PlaylistOp)>, tx: Sender<Play
                 continue;
             }
             let kind = match &op {
-                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } | PlaylistOp::PullLyrics { .. } => None,
+                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } | PlaylistOp::PullLyrics { .. } | PlaylistOp::PhoneStatus { .. } | PlaylistOp::PullPhone { .. } => None,
                 PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } | PlaylistOp::PushLyrics { .. } => Some("offsets"),
                 PlaylistOp::Fav { .. } => Some("favs"),
                 _ => Some("playlists"),

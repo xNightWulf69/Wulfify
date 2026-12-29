@@ -23,6 +23,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+#[path = "phone.rs"]
+mod phone;
 #[path = "spotify.rs"]
 mod spotify;
 
@@ -39,7 +41,7 @@ const FFMPEG_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/downl
 // ---------------------------------------------------------------------------------------------
 // Data passed between the UI and the worker threads
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct YtResult {
     pub id: String,
     pub title: String,
@@ -47,14 +49,17 @@ pub struct YtResult {
     // Known for songs from YouTube Music, else empty.
     pub album: String,
     pub duration: f64,
+    // Marked as explicit on YouTube Music.
+    #[serde(default)]
+    pub explicit: bool,
     // Found on the Songs tab (square cover art) rather than Videos (16:9).
     pub music: bool,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CoverChoice { Thumbnail, Folder(PathBuf), File(PathBuf) }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub title: String,
     pub artist: String,
@@ -73,6 +78,13 @@ struct Job {
     root: PathBuf,
     // From a playlist import: kept in the waiting folder instead of going into the library.
     waiting: bool,
+    // Picked on the phone (phone.rs): nobody is at the PC, so it has to work itself out.
+    phone: bool,
+    // For an import: the song that is wanted, and other results that are the same song.
+    want: Option<crate::spotlink::Want>,
+    others: Vec<String>,
+    // See yt_login in main.rs.
+    login: String,
 }
 
 #[derive(Default, Clone)]
@@ -94,6 +106,11 @@ pub enum YtMsg {
     SpotHits(u64, usize, Result<Vec<YtResult>, String>),
     Waiting(u64, PathBuf),
     WaitSong(spotify::WaitSong),
+    // The waiting folder was read (true), or one new song in it (false). The cover of a waiting song.
+    WaitRead(bool),
+    WaitCover(PathBuf, Option<egui::ColorImage>),
+    // An import from before Wulfify was closed.
+    SpotResume(spotify::Resumed),
     // A waiting song was moved into the music folder (or not): its old path, title, new file and new cover.
     WaitSaved(PathBuf, String, Result<(PathBuf, Option<PathBuf>), String>),
 }
@@ -145,6 +162,9 @@ pub struct YtState {
     info_busy: HashSet<String>,
     // The result under the mouse and since when (details are fetched early after a short hover).
     hover: Option<(String, Instant)>,
+    // Downloads that were taken back before they started.
+    cancelled: std::sync::Arc<std::sync::Mutex<HashSet<u64>>>,
+    phone: phone::Phone,
     // The switch to the faster yt-dlp was started this session (it happens once, by itself).
     upgrade_tried: bool,
     spot: spotify::Spot,
@@ -158,9 +178,10 @@ impl YtState {
         let thumb_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
         // Two downloads at a time.
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        let cancelled: std::sync::Arc<std::sync::Mutex<HashSet<u64>>> = Default::default();
         for _ in 0..2 {
-            let (job_rx, tx, ctx) = (job_rx.clone(), tx.clone(), ctx.clone());
-            std::thread::spawn(move || download_worker(job_rx, tx, ctx));
+            let (job_rx, tx, ctx, cancelled) = (job_rx.clone(), tx.clone(), ctx.clone(), cancelled.clone());
+            std::thread::spawn(move || download_worker(job_rx, tx, ctx, cancelled));
         }
         {
             let tx = tx.clone();
@@ -169,9 +190,12 @@ impl YtState {
             std::thread::spawn(move || thumb_worker(thumb_rx, tx, ctx, gen));
         }
         Self {
+            cancelled, phone: Default::default(),
             tx, rx, job_tx, thumb_tx, thumb_gen, ctx,
             query: String::new(), music: true, searching: false, seq: 0, results: Vec::new(), error: String::new(),
-            thumbs: HashMap::new(), thumb_req: HashSet::new(), jobs: Vec::new(), next_id: 1, dialog: None,
+            thumbs: HashMap::new(), thumb_req: HashSet::new(), jobs: Vec::new(),
+            // Counts on from the clock, so files left by an earlier run are never taken for a new download's.
+            next_id: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64), dialog: None,
             installing: false, install_msg: String::new(), tools_ok: tools_ready(), focus: true,
             info_cache: HashMap::new(), info_busy: HashSet::new(), hover: None, upgrade_tried: false, spot: spotify::Spot::default(),
         }
@@ -378,7 +402,7 @@ fn search(query: String, music: bool) -> Result<Vec<YtResult>, String> {
     // that ever stops working, yt-dlp still finds them.
     if music {
         if let Ok(hits) = crate::spotlink::music_search(&query) {
-            return Ok(hits.into_iter().take(RESULTS).map(|h| YtResult { id: h.id, title: h.title, channel: h.artist, album: h.album, duration: h.dur, music: true }).collect());
+            return Ok(hits.into_iter().take(RESULTS).map(|h| YtResult { id: h.id, title: h.title, channel: h.artist, album: h.album, duration: h.dur, explicit: h.explicit, music: true }).collect());
         }
     }
     let target = if music { format!("https://music.youtube.com/search?q={}#songs", url_encode(&query)) } else { format!("ytsearch{RESULTS}:{query}") };
@@ -395,7 +419,7 @@ fn search(query: String, music: bool) -> Result<Vec<YtResult>, String> {
             if title.is_empty() { continue; }
             let channel = json_str(e, &["artists", "artist", "channel", "uploader"]);
             let duration = e.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
-            res.push(YtResult { id, title, channel, album: String::new(), duration, music });
+            res.push(YtResult { id, title, channel, album: String::new(), duration, explicit: false, music });
         }
     }
     if res.is_empty() { return Err("No results.".into()); }
@@ -508,25 +532,165 @@ fn clear_tmp(id: u64) {
     }
 }
 
-fn download_worker(rx: std::sync::Arc<std::sync::Mutex<Receiver<Job>>>, tx: Sender<YtMsg>, ctx: egui::Context) {
+const NO_NET: &str = "No internet";
+
+fn online() -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    ("www.youtube.com", 443).to_socket_addrs().map_or(false, |mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).is_ok()))
+}
+
+// YouTube won't give this upload to anyone who isn't signed in, or at all.
+fn wants_age(e: &str) -> bool { e.contains("confirm your age") || e.contains("inappropriate for some users") }
+
+// Why the download still failed with your sign-in.
+fn why_no_login(e: &str) -> &'static str {
+    let l = e.to_lowercase();
+    if l.contains("could not copy") || l.contains("database is locked") || l.contains("permission denied") { "Your browser has its sign-in locked while it is open. Close it completely and try again, or use Firefox." }
+    else if l.contains("decrypt") || l.contains("dpapi") { "This browser doesn't let other programs read its sign-in. Use Firefox or a cookies file (Settings > YouTube)." }
+    else if l.contains("could not find") || l.contains("no such file") || l.contains("cookies") && l.contains("netscape") { "No YouTube sign-in was found there. Check Settings > YouTube > Age-restricted songs." }
+    else if wants_age(e) { "YouTube still wants an age check. Is that browser signed in to YouTube, and is the account's age confirmed?" }
+    else { "The download failed with your YouTube sign-in. Try again later, or press Other to pick another upload." }
+}
+
+fn locked(e: &str) -> bool {
+    ["confirm your age", "inappropriate for some users", "Video unavailable", "Private video", "not available", "has been removed"].iter().any(|w| e.contains(w))
+}
+
+// yt-dlp's errors are written for its own command line.
+fn plain_error(e: &str) -> String {
+    if e.contains("confirm your age") || e.contains("inappropriate for some users") { return "YouTube wants an age check for this one, and no other upload was found. Press Other to pick one yourself.".into(); }
+    if e.contains("not a bot") { return "YouTube is blocking downloads for now because there were a lot of them. Try again in an hour or so.".into(); }
+    if locked(e) { return "This upload is not available, and no other one was found. Press Other to pick one yourself.".into(); }
+    e.to_string()
+}
+
+// The same song elsewhere on YouTube, best first.
+fn other_uploads(job: &Job) -> Vec<String> {
+    let Some(w) = &job.want else { return Vec::new() };
+    let mut out = job.others.clone();
+    let mut res = search(format!("{} {}", w.artist.replace(',', " "), w.title), false).unwrap_or_default();
+    res.retain(|r| crate::spotlink::same_sound(w, &r.title, &r.channel, r.duration));
+    let off = |r: &YtResult| if w.dur > 0.0 && r.duration > 0.0 { (w.dur - r.duration).abs() } else { 5.0 };
+    res.sort_by(|a, b| off(a).total_cmp(&off(b)));
+    for r in res { if r.id != job.video_id && !out.contains(&r.id) { out.push(r.id); } }
+    out.truncate(5);
+    out
+}
+
+// The parts of a video that are not music (talking, skits), from SponsorBlock: start and end in seconds. Also
+// the length of the video, 0 if not known. Cutting them is done here and not by yt-dlp, which needs ffprobe
+// for it: another 100 MB program only to read a length.
+fn not_music(id: &str) -> (Vec<(f64, f64)>, f64) {
+    let url = format!("https://sponsor.ajay.app/api/skipSegments?videoID={id}&category=music_offtopic");
+    for wait in [0, 2, 5] {
+        std::thread::sleep(Duration::from_secs(wait));
+        match ureq::get(&url).timeout(Duration::from_secs(10)).call() {
+            Ok(r) => return r.into_json::<serde_json::Value>().map(|v| read_segments(&v)).unwrap_or_default(),
+            // Nothing is known about this video, which goes for most.
+            Err(ureq::Error::Status(404, _)) => break,
+            Err(_) => {}
+        }
+    }
+    Default::default()
+}
+
+fn read_segments(v: &serde_json::Value) -> (Vec<(f64, f64)>, f64) {
+    let mut len = 0.0_f64;
+    let mut out = Vec::new();
+    for s in v.as_array().into_iter().flatten() {
+        if s.get("actionType").and_then(|a| a.as_str()).map_or(false, |a| a != "skip") { continue; }
+        len = len.max(s.get("videoDuration").and_then(|d| d.as_f64()).unwrap_or(0.0));
+        let at = |i: usize| s.pointer(&format!("/segment/{i}")).and_then(|x| x.as_f64());
+        if let (Some(a), Some(b)) = (at(0), at(1)) { if b > a { out.push((a, b)); } }
+    }
+    (out, len)
+}
+
+// What is left after taking `cut` out: pieces from .. to, None = to the end.
+fn pieces(mut cut: Vec<(f64, f64)>, len: f64) -> Vec<(f64, Option<f64>)> {
+    cut.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let mut at = 0.0;
+    for (a, b) in cut {
+        // Less than a second in between is not worth keeping.
+        if a - at > 1.0 { out.push((at, Some(a))); }
+        at = b.max(at);
+    }
+    if len <= 0.0 || len - at > 1.0 { out.push((at, None)); }
+    out
+}
+
+fn download_worker(rx: std::sync::Arc<std::sync::Mutex<Receiver<Job>>>, tx: Sender<YtMsg>, ctx: egui::Context, cancelled: std::sync::Arc<std::sync::Mutex<HashSet<u64>>>) {
     loop {
         let job = rx.lock().ok().and_then(|g| g.recv().ok());
         let Some(job) = job else { return };
         let id = job.id;
-        let res = run_job(&job, &tx, &ctx);
-        clear_tmp(id);
+        if cancelled.lock().map_or(false, |mut c| c.remove(&id)) { continue; }
+        let alone = job.waiting || job.phone;
+        let mut audio = job.video_id.clone();
+        let mut first_error: Option<String> = None;
+        let mut others: Option<Vec<String>> = None;
+        // Your account is only used for a song that cannot be had without it.
+        let mut signed_in = false;
+        let mut login_error = "";
+        let res = loop {
+            let r = run_job(&job, &audio, signed_in, &tx, &ctx);
+            clear_tmp(id);
+            let Err(e) = &r else { break r };
+            // A playlist goes on by itself when the internet is back, instead of failing every song.
+            if alone && !online() {
+                let _ = tx.send(YtMsg::Progress(id, 0.0, NO_NET));
+                ctx.request_repaint();
+                while !online() { std::thread::sleep(Duration::from_secs(15)); }
+                continue;
+            }
+            if !signed_in && first_error.is_none() && wants_age(e) && !job.login.is_empty() {
+                signed_in = true;
+                first_error = Some(e.clone());
+                continue;
+            }
+            if signed_in { login_error = why_no_login(e); signed_in = false; }
+            // Age check, region lock or taken down: the same song from another upload.
+            if alone && (locked(e) || !login_error.is_empty()) {
+                first_error.get_or_insert_with(|| e.clone());
+                let list = others.get_or_insert_with(|| other_uploads(&job));
+                if !list.is_empty() { audio = list.remove(0); continue; }
+            }
+            let e = first_error.as_deref().unwrap_or(e);
+            break Err(match login_error {
+                "" if wants_age(e) && job.login.is_empty() => "YouTube wants an age check for this one. Settings > YouTube can use your own YouTube sign-in for that, or press Other to pick another upload.".into(),
+                "" => plain_error(e),
+                why => why.to_string(),
+            });
+        };
         let _ = tx.send(match res { Ok((p, _)) if job.waiting => YtMsg::Waiting(id, p), Ok((p, c)) => YtMsg::Done(id, p, c), Err(e) => YtMsg::Failed(id, e) });
         ctx.request_repaint();
     }
 }
 
 // Returns the saved file and, when one was created, the new cover.png of the album folder.
-fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBuf, Option<PathBuf>), String> {
+// `audio`: the video the sound comes from; the cover and details always come from the one that was picked.
+fn run_job(job: &Job, audio: &str, signed_in: bool, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBuf, Option<PathBuf>), String> {
     let progress = |pct: f32, stage: &'static str| { let _ = tx.send(YtMsg::Progress(job.id, pct, stage)); ctx.request_repaint(); };
     let tmp = tmp_dir();
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     clear_tmp(job.id);
     let ffmpeg = ffmpeg_path().ok_or("ffmpeg is missing. Use Settings > YouTube > Download.")?;
+
+    let mut meta = job.meta.clone();
+    if job.phone {
+        // A song needs an album for its folder. YouTube Music usually knows it; otherwise it is a single,
+        // which goes by its own name.
+        if meta.album.trim().is_empty() || meta.year.trim().is_empty() {
+            let info = fetch_info(&job.video_id);
+            if meta.album.trim().is_empty() { meta.album = info.album; }
+            if meta.year.trim().is_empty() { meta.year = info.year; }
+        }
+        if meta.album.trim().is_empty() { meta.album = meta.title.clone(); }
+        // There already: added at the PC in the meantime, or right before Wulfify closed.
+        let dest = dest_path(&job.root, &meta);
+        if dest.is_file() { return Ok((dest, None)); }
+    }
 
     // 1. Download the audio (format 140 is YouTube's 128 kbps AAC).
     progress(0.0, "Downloading");
@@ -534,8 +698,16 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
     c.arg("-f").arg("140/bestaudio[ext=m4a]/bestaudio")
         .arg("--no-playlist").arg("--newline").arg("--no-part").arg("--fixup").arg("never")
         .arg("-o").arg(tmp.join(format!("{}.%(ext)s", job.id)));
-    if job.meta.sponsorblock { c.arg("--sponsorblock-remove").arg("music_offtopic"); }
-    c.arg(format!("https://www.youtube.com/watch?v={}", job.video_id));
+    if signed_in {
+        let file = Path::new(&job.login);
+        if file.is_absolute() {
+            // yt-dlp writes to the cookies file it is given, so it gets a copy (deleted with the other leftovers).
+            let copy = tmp.join(format!("{}.json", job.id));
+            std::fs::copy(file, &copy).map_err(|e| format!("No such file: cookies {e}"))?;
+            c.arg("--cookies").arg(copy);
+        } else { c.arg("--cookies-from-browser").arg(&job.login); }
+    }
+    c.arg(format!("https://www.youtube.com/watch?v={audio}"));
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("Could not start yt-dlp: {e}"))?;
     let stderr = child.stderr.take();
@@ -545,13 +717,13 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
         s
     });
     if let Some(out) = child.stdout.take() {
+        // Every few percent is enough; each step redraws the window.
+        let mut shown = 0.0_f32;
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if line.starts_with("[download]") {
                 if let Some(pct) = line.split_whitespace().find(|w| w.ends_with('%')).and_then(|w| w.trim_end_matches('%').parse::<f32>().ok()) {
-                    progress(pct / 100.0 * 0.85, "Downloading");
+                    if pct - shown >= 4.0 { shown = pct; progress(pct / 100.0 * 0.85, "Downloading"); }
                 }
-            } else if line.starts_with("[SponsorBlock]") || line.starts_with("[ModifyChapters]") {
-                progress(0.87, "Cutting");
             }
         }
     }
@@ -559,20 +731,49 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
     let err_text = err_thread.join().unwrap_or_default();
     if !status.success() { return Err(last_lines(&err_text)); }
     let pre = format!("{}.", job.id);
-    let input = std::fs::read_dir(&tmp).map_err(|e| e.to_string())?.flatten()
+    let mut input = std::fs::read_dir(&tmp).map_err(|e| e.to_string())?.flatten()
         .filter(|e| { let n = e.file_name().to_string_lossy().to_string(); n.starts_with(&pre) && !n.ends_with(".json") && !n.ends_with(".jpg") && !n.ends_with(".webp") && !n.contains(".out.") })
         .max_by_key(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
         .map(|e| e.path())
         .ok_or("yt-dlp finished but no audio file was found")?;
 
+    // Parts that are not music are left out while copying: ffmpeg gets a list of the pieces to keep.
+    let is_m4a = |p: &Path| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"));
+    let mut list = None;
+    if job.meta.sponsorblock {
+        progress(0.87, "Cutting");
+        let (cut, len) = not_music(audio);
+        let keep = if cut.is_empty() { Vec::new() } else { pieces(cut, len) };
+        // Other formats (rare) can only be cut roughly, to a few seconds: those become AAC first.
+        if !keep.is_empty() && !is_m4a(&input) {
+            let full = tmp.join(format!("{}.full.m4a", job.id));
+            let mut c = Command::new(&ffmpeg);
+            winsys::no_console(&mut c);
+            c.arg("-hide_banner").arg("-loglevel").arg("error").arg("-y").arg("-i").arg(&input).arg("-map").arg("0:a:0").arg("-vn").arg("-c:a").arg("aac").arg("-b:a").arg("128k").arg(&full);
+            run_capture(c).map_err(|e| format!("ffmpeg failed: {e}"))?;
+            input = full;
+        }
+        if let (false, Some(name)) = (keep.is_empty(), input.file_name()) {
+            let mut text = String::from("ffconcat version 1.0\n");
+            for (from, to) in keep {
+                text.push_str(&format!("file '{}'\ninpoint {from:.3}\n", name.to_string_lossy()));
+                if let Some(to) = to { text.push_str(&format!("outpoint {to:.3}\n")); }
+            }
+            let p = tmp.join(format!("{}.pieces.txt", job.id));
+            std::fs::write(&p, text).map_err(|e| e.to_string())?;
+            list = Some(p);
+        }
+    }
+
     // 2. Clean copy: audio only, no metadata, no chapters. AAC is copied as-is; anything else becomes AAC 128 kbps.
     progress(0.9, "Cleaning");
-    let is_m4a = input.extension().map_or(false, |e| e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("mp4"));
+    let is_m4a = is_m4a(&input);
     let clean = tmp.join(format!("{}.out.m4a", job.id));
     let mut c = Command::new(&ffmpeg);
     winsys::no_console(&mut c);
-    c.arg("-hide_banner").arg("-loglevel").arg("error").arg("-y").arg("-i").arg(&input)
-        .arg("-map").arg("0:a:0").arg("-vn");
+    c.arg("-hide_banner").arg("-loglevel").arg("error").arg("-y");
+    match &list { Some(l) => { c.arg("-f").arg("concat").arg("-safe").arg("0").arg("-i").arg(l); } None => { c.arg("-i").arg(&input); } }
+    c.arg("-map").arg("0:a:0").arg("-vn");
     if is_m4a { c.arg("-c:a").arg("copy"); } else { c.arg("-c:a").arg("aac").arg("-b:a").arg("128k"); }
     c.arg("-map_metadata").arg("-1").arg("-map_chapters").arg("-1").arg("-fflags").arg("+bitexact").arg("-movflags").arg("+faststart").arg(&clean);
     run_capture(c).map_err(|e| format!("ffmpeg failed: {e}"))?;
@@ -583,7 +784,6 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
     if job.waiting {
         // A playlist import: what YouTube Music knows about the album is filled in, and the song goes to the
         // waiting folder until its details have been looked at.
-        let mut meta = job.meta.clone();
         if meta.album.trim().is_empty() || meta.year.trim().is_empty() {
             let info = fetch_info(&job.video_id);
             if meta.album.trim().is_empty() { meta.album = info.album; }
@@ -592,14 +792,16 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
         write_tags(&clean, &meta, cover_img.as_ref().and_then(jpeg_bytes))?;
         let dest = spotify::waiting_path(&meta, &job.video_id);
         std::fs::create_dir_all(spotify::waiting_dir()).map_err(|e| e.to_string())?;
-        std::fs::copy(&clean, &dest).map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+        // Under another name until it is complete, so a half-copied song never counts as downloaded.
+        let part = tmp.join(format!("{}.copy", job.id));
+        std::fs::copy(&clean, &part).and_then(|_| std::fs::rename(&part, &dest)).map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
         progress(1.0, "Done");
         return Ok((dest, None));
     }
-    write_tags(&clean, &job.meta, cover_img.as_ref().and_then(jpeg_bytes))?;
+    write_tags(&clean, &meta, cover_img.as_ref().and_then(jpeg_bytes))?;
 
     // 4. Into the album folder, replacing any file with the same name.
-    let dest = dest_path(&job.root, &job.meta);
+    let dest = dest_path(&job.root, &meta);
     let folder = dest.parent().ok_or("Bad destination folder")?.to_path_buf();
     std::fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
     let staging = folder.join(format!(".{}.wulfify-part", job.id));
@@ -664,6 +866,7 @@ fn fmt_dur(s: f64) -> String {
 
 impl WulfifyApp {
     pub(crate) fn poll_youtube(&mut self) {
+        self.resume_import_once();
         let mut done: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
         while let Ok(m) = self.yt.rx.try_recv() {
             match m {
@@ -707,16 +910,17 @@ impl WulfifyApp {
                 }
                 YtMsg::Progress(id, pct, stage) => {
                     if let Some(j) = self.yt.jobs.iter_mut().find(|j| j.id == id) { j.pct = pct; j.stage = stage; }
+                    if stage != NO_NET { self.on_phone_started(id); }
                 }
                 YtMsg::Done(id, path, cover) => {
                     let title = self.yt.jobs.iter().find(|j| j.id == id).map(|j| j.title.clone()).unwrap_or_default();
                     self.yt.jobs.retain(|j| j.id != id);
-                    done.push((title, path, cover));
+                    if !self.on_phone_done(id, &path, cover.clone()) { done.push((title, path, cover)); }
                 }
                 YtMsg::Failed(id, e) => {
                     let title = self.yt.jobs.iter().find(|j| j.id == id).map(|j| j.title.clone()).unwrap_or_default();
                     self.yt.jobs.retain(|j| j.id != id);
-                    if !self.on_import_failed(id, &e) { self.toast(format!("Could not save \"{title}\": {e}")); }
+                    if !self.on_phone_failed(id, &e) && !self.on_import_failed(id, &e) { self.toast(format!("Could not save \"{title}\": {e}")); }
                 }
                 YtMsg::SpotList(r) => self.on_spot_list(r),
                 YtMsg::SpotHits(gen, i, r) => self.on_spot_hits(gen, i, r),
@@ -725,10 +929,16 @@ impl WulfifyApp {
                     self.on_waiting_done(id, path);
                 }
                 YtMsg::WaitSong(s) => self.on_wait_song(s),
+                YtMsg::WaitRead(all) => self.on_wait_read(all),
+                YtMsg::WaitCover(p, c) => self.on_wait_cover(p, c),
+                YtMsg::SpotResume(r) => self.on_spot_resume(r),
                 YtMsg::WaitSaved(p, t, r) => self.on_wait_saved(p, t, r),
             }
         }
         for (title, path, cover) in done { self.add_downloaded_song(&title, path, cover); }
+        self.keep_import(false);
+        self.phone_tick();
+        if !self.yt_view { self.import_page_left(); }
         // The page is cleared when you leave it: results, thumbnails and the search box. Downloads carry on.
         if !self.yt_view && self.yt.dialog.is_none() && (!self.yt.thumbs.is_empty() || !self.yt.results.is_empty() || !self.yt.query.is_empty() || self.yt.searching) {
             self.yt.thumbs = HashMap::new();
@@ -812,6 +1022,26 @@ impl WulfifyApp {
                 ui.add(egui::TextEdit::singleline(&mut self.music_root).desired_width(200.0));
             });
             if pick { if let Some(f) = rfd::FileDialog::new().pick_folder() { self.music_root = f.display().to_string(); } }
+        });
+        self.phone_settings(ui);
+        cards::heading(ui, "Age-restricted songs");
+        cards::card(ui, |ui| {
+            const FROM: [&str; 4] = ["Off", "Firefox", "Vivaldi", "Cookies file"];
+            let was = match self.yt_login.as_str() { "" => 0, "firefox" => 1, "vivaldi" => 2, _ => 3 };
+            let mut sel = was;
+            cards::row(ui, "Use my YouTube sign-in", "Only for songs YouTube asks an age check for. Everything else downloads without it.", cards::width_of_choices(&FROM), |ui| cards::choice(ui, "yt_login", &mut sel, &FROM));
+            let mut pick = false;
+            if sel != was {
+                match sel { 0 => self.yt_login.clear(), 1 => self.yt_login = "firefox".into(), 2 => self.yt_login = "vivaldi".into(), _ => pick = true }
+            }
+            match sel {
+                0 => {}
+                1 => cards::note(ui, "Sign in to YouTube once in Firefox on this PC, with an account whose age is confirmed. This is the one that works most reliably."),
+                2 => cards::note(ui, "Vivaldi has to be fully closed while such a song downloads, and it may not let other programs read its sign-in at all. If it doesn't work, use Firefox."),
+                _ => { cards::row(ui, "Cookies file", if sel == was { self.yt_login.as_str() } else { "" }, 130.0, |ui| if ui.add(cards::small_button("Choose...")).clicked() { pick = true; }); }
+            }
+            if sel > 0 { cards::note(ui, "YouTube can block accounts that download a lot, so a spare account is safer. Wulfify doesn't store or send your sign-in anywhere else."); }
+            if pick { if let Some(f) = rfd::FileDialog::new().add_filter("Cookies (cookies.txt)", &["txt"]).pick_file() { self.yt_login = f.display().to_string(); } }
         });
         cards::heading(ui, "Helper programs");
         cards::card(ui, |ui| {
@@ -1122,7 +1352,7 @@ impl WulfifyApp {
             let id = self.yt.next_id;
             self.yt.next_id += 1;
             self.yt.jobs.push(JobView { id, title: d.meta.title.trim().to_string(), pct: 0.0, stage: "Waiting" });
-            let _ = self.yt.job_tx.send(Job { id, video_id: d.result.id.clone(), meta: d.meta.clone(), root, waiting: false });
+            let _ = self.yt.job_tx.send(Job { id, video_id: d.result.id.clone(), meta: d.meta.clone(), root, waiting: false, phone: false, want: None, others: Vec::new(), login: self.yt_login.clone() });
             return;
         }
         if open && !cancel { self.yt.dialog = Some(d); }

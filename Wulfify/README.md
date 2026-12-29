@@ -407,9 +407,19 @@ the gear menu at the top right of the lyrics page.
 - YouTube > Spotify playlist (spotlink.rs, spotify.rs): finds the songs of a public playlist you don't have.
   Songs are compared leniently (spotlink.rs: brackets, feat., remastered, punctuation and starred-out words
   don't matter; remixes and live versions do). YouTube Music is asked directly for artist, album and length,
-  with yt-dlp as the fallback. Approved matches download to <app data>\waiting and only join the library once their details are saved.
+  with yt-dlp as the fallback. import_state.rs keeps an unfinished import in import.json, carries on at the next
+  start, deletes cut-off files and drops everything once the playlist is finished. Approved matches download to <app data>\waiting and only join the library once their details are saved.
   A link gives the first 100 songs; a CSV export has no limit.
 - Your own lyrics (ownlyrics.rs, lyrics_edit.rs): load a .lrc / .txt file or paste, shared through Jellyfin.
+- Age-restricted songs can use your own YouTube sign-in (Settings > YouTube; Firefox, Vivaldi or a cookies file). It
+  is only tried after YouTube asks for an age check.
+- After saving a song the Jellyfin music library is scanned at once (server.rs, jf_scan_music) instead of through the
+  file update message, which Jellyfin holds back for a minute. The Sync button does the same first.
+- Library health skips songs the server got in the last half hour, and a known length is kept while the server
+  reads a file again.
+- Songs picked in Wulfify Mobile (Home > Add music) are downloaded by this PC (phone.rs). They come through Jellyfin,
+  so they wait while the PC is off. With several PCs, one does the downloading. Settings > YouTube turns it off.
+- Search (search.rs): "--name" leaves songs out, as in "--Eminem --Jessie Reyez" or "love --Taylor Swift".
 - Lyrics close when something in the sidebar is clicked. Removing a list of downloads stops its running download.
 
 ### 0.6.9

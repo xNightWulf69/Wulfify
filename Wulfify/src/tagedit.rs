@@ -81,7 +81,7 @@ impl WulfifyApp {
     // Tells Jellyfin about saved or changed files and plans the follow-up syncs.
     // `changes` are local paths with "Created", "Modified" or "Deleted".
     pub(crate) fn notify_server(&mut self, changes: Vec<(PathBuf, &'static str)>) {
-        let Some(s) = self.jellyfin() else { return };
+        if !self.has_jellyfin() { return; }
         let root = self.music_root_path();
         let changes: Vec<(PathBuf, &'static str)> = changes.into_iter().filter(|(p, _)| p.starts_with(&root)).collect();
         if changes.is_empty() { return; }
@@ -102,14 +102,32 @@ impl WulfifyApp {
                 _ => {}
             }
         }
-        let full = updates.is_empty();
-        std::thread::spawn(move || { let _ = server::jf_scan(s, updates, full); });
+        // Songs saved right after each other go in one scan.
+        self.scan_updates.extend(updates);
+        self.scan_at = Some(Instant::now() + Duration::from_millis(1500));
+    }
+
+    // Sync button: Jellyfin looks at the music folder first, or a sync only shows what it knew already.
+    pub(crate) fn scan_and_sync(&mut self, s: server::Server) {
+        if s.kind == server::Kind::Jellyfin { self.resync_edit = true; self.scan_at = Some(Instant::now()); }
+        self.start_sync(s);
+    }
+
+    fn scan_tick(&mut self) {
+        let Some(at) = self.scan_at else { return };
+        let left = at.saturating_duration_since(Instant::now());
+        if !left.is_zero() { self.yt_ctx().request_repaint_after(left); return; }
+        self.scan_at = None;
+        let updates = std::mem::take(&mut self.scan_updates);
+        let Some(s) = self.jellyfin() else { return };
+        std::thread::spawn(move || { let _ = server::jf_scan_music(s, updates); });
         self.resync_round = 0;
-        self.resync_at = Some(Instant::now() + Duration::from_secs(8));
+        self.resync_at = Some(Instant::now() + Duration::from_secs(5));
     }
 
     // Starts the planned sync when it is due.
     pub(crate) fn resync_tick(&mut self) {
+        self.scan_tick();
         let Some(at) = self.resync_at else { return };
         if Instant::now() < at { return; }
         let Some(s) = self.jellyfin() else { self.resync_at = None; self.scan_pending.clear(); return };
@@ -121,8 +139,9 @@ impl WulfifyApp {
         server::spawn_sync(s, self.sync_tx.clone());
     }
 
-    // After a Jellyfin sync: songs still not on the server get another try later. Jellyfin can take
-    // about a minute to act on file changes, so there are a few checks spread over two to three minutes.
+    // After a Jellyfin sync: songs still not on the server get another try later. The music library is
+    // scanned right away, so they are usually there within seconds; the later checks are for big libraries,
+    // and for servers where that scan is not allowed (their quick update takes Jellyfin a minute).
     pub(crate) fn after_server_sync(&mut self) {
         let on_server = self.server_files();
         let before = self.scan_pending.len();
@@ -133,15 +152,18 @@ impl WulfifyApp {
         let waiting = !self.scan_pending.is_empty();
         let mut done = false;
         match (self.resync_round, waiting) {
-            (1, _) => self.resync_at = Some(Instant::now() + Duration::from_secs(25)),
-            (2, true) => {
-                // The quick update was not enough: ask for a full library scan and check again later.
+            (1, _) => self.resync_at = Some(Instant::now() + Duration::from_secs(8)),
+            (2, _) => self.resync_at = Some(Instant::now() + Duration::from_secs(15)),
+            (3, true) => self.resync_at = Some(Instant::now() + Duration::from_secs(40)),
+            // Changed details can take the server a little longer to read.
+            (3, false) if self.resync_edit => self.resync_at = Some(Instant::now() + Duration::from_secs(40)),
+            (4, true) => {
+                // Not enough: ask for a full library scan and check again later.
                 if let Some(s) = self.jellyfin() { std::thread::spawn(move || { let _ = server::jf_scan(s, Vec::new(), true); }); }
-                self.resync_at = Some(Instant::now() + Duration::from_secs(75));
+                self.resync_at = Some(Instant::now() + Duration::from_secs(60));
             }
-            (2, false) if self.resync_edit => self.resync_at = Some(Instant::now() + Duration::from_secs(60)),
-            (3, true) => self.resync_at = Some(Instant::now() + Duration::from_secs(60)),
-            (r, true) if r >= 4 => {
+            (5, true) => self.resync_at = Some(Instant::now() + Duration::from_secs(60)),
+            (r, true) if r >= 6 => {
                 let n = self.scan_pending.len();
                 self.scan_pending.clear();
                 self.toast(format!("Jellyfin has not picked up {n} new song(s) yet. Sync again later; if it never shows up, check that the Jellyfin account is an administrator and that its music library includes {}.", self.music_root.trim()));
@@ -168,6 +190,11 @@ impl WulfifyApp {
             if let Some(sp) = by_local.get(&lower(&t.path)) { map.insert(t.path.clone(), sp.clone()); }
         }
         if map.is_empty() { return map; }
+        // The server may not have worked out the length yet; the local copy knows it.
+        let secs: HashMap<PathBuf, f64> = self.library.tracks.iter().filter_map(|t| map.get(&t.path).map(|n| (n.clone(), t.duration_secs))).collect();
+        for t in &mut self.library.tracks {
+            if t.duration_secs <= 0.5 { if let Some(s) = secs.get(&t.path) { t.duration_secs = *s; } }
+        }
         let liked_moved: Vec<PathBuf> = map.iter().filter(|(o, _)| self.library.liked.contains_key(*o)).map(|(_, n)| n.clone()).collect();
         self.library.tracks.retain(|t| !map.contains_key(&t.path));
         self.scan_pending.retain(|p| !map.contains_key(p));

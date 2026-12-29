@@ -4,6 +4,7 @@ mod library;
 mod lyrics;
 mod ownlyrics;
 mod lyrics_edit;
+mod search;
 mod settings;
 mod player;
 mod server;
@@ -493,11 +494,18 @@ struct WulfifyApp {
     tray_events: tray::TrayEvents,
     media: media::Media,
     music_root: String,
+    // Whose YouTube sign-in to use for age-restricted songs: "" = nobody's, a browser's name, or a cookies file.
+    yt_login: String,
+    // Download the songs picked on the phone (phone.rs).
+    phone_downloads: bool,
     yt: youtube::YtState,
     yt_view: bool,
     // Edit details, and the follow-up syncs after files in the music folder change
     edit: Option<tagedit::EditState>,
     scan_pending: Vec<PathBuf>,
+    // Changed files Jellyfin has not been told about yet, and when it will be.
+    scan_updates: Vec<(String, &'static str)>,
+    scan_at: Option<Instant>,
     resync_at: Option<Instant>,
     // When to quietly re-read the server's song list (after Jellyfin reports library changes, and once
     // shortly after start-up), so new, removed and edited server songs show up without pressing Sync.
@@ -638,9 +646,9 @@ impl WulfifyApp {
             sonar_channel: if settings.sonar_channel.is_empty() { "aux".into() } else { settings.sonar_channel.clone() },
             sonar_enabled: settings.sonar_enabled, output_device: settings.output_device.clone(), sonar: pages::SonarUi::default(), flow: None, island: island::IslandState::default(), song_fx: Default::default(),
             close_to_tray: settings.close_to_tray, quitting: false, in_tray: false, tray_offscreen_check: Instant::now(), restore_frames: 0, root_hwnd,
-            tray: None, tray_tried: false, tray_events, media, music_root: settings.music_root.clone(),
+            tray: None, tray_tried: false, tray_events, media, music_root: settings.music_root.clone(), yt_login: settings.yt_login.clone(), phone_downloads: settings.phone_downloads,
             yt, yt_view: false,
-            edit: None, scan_pending: Vec::new(), resync_at: None, lib_sync_at: Some(Instant::now() + Duration::from_secs(8)), resync_round: 0, resync_edit: false, quiet_sync: HashSet::new(),
+            edit: None, scan_pending: Vec::new(), scan_updates: Vec::new(), scan_at: None, resync_at: None, lib_sync_at: Some(Instant::now() + Duration::from_secs(8)), resync_round: 0, resync_edit: false, quiet_sync: HashSet::new(),
             plays: settings::load_plays(), plays_dirty: false, plays_saved: Instant::now(), view_idx: Vec::new(), view_sig: String::new(), view_at: Instant::now(), await_ready: false, table_view_key: String::new(), context_key: String::new(),
             content_rect: egui::Rect::NOTHING, lyrics_t: 0.0, fade_key: String::new(), page_shapes: Vec::new(), page_anim: None, sidebar_anim: None, focus_search: false, shown_tick: Instant::now(),
             thumbbar, thumb_rx,
@@ -1544,7 +1552,7 @@ impl WulfifyApp {
             volume: self.volume, shuffle: self.shuffle, repeat: self.repeat, repeat_all: self.repeat_all, lyrics_font: self.lyrics_font, sidebar_width: self.sidebar_width.round(),
             skip_silence: self.skip_silence, crossfade: self.crossfade_on, crossfade_secs: self.crossfade_secs,
             normalize: self.normalize, target_lufs: self.target_lufs, no_split: self.no_split.clone(),
-            close_to_tray: self.close_to_tray, island: self.island_on, music_root: self.music_root.clone(),
+            close_to_tray: self.close_to_tray, island: self.island_on, music_root: self.music_root.clone(), yt_login: self.yt_login.clone(), phone_downloads: self.phone_downloads,
             island_hotkey: self.island_hotkey,
             island_over_fullscreen: self.island_over_fs,
             island_x: self.island_x, island_bottom: self.island_bottom, island_over_taskbar: self.island_over_taskbar,
@@ -2929,7 +2937,7 @@ impl WulfifyApp {
 
     fn push_pl(&mut self, op: server::PlaylistOp) {
         // While local changes are on their way to the server, a refreshed list must not overwrite them.
-        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. } | server::PlaylistOp::PushLyrics { .. } | server::PlaylistOp::PullLyrics { .. }) {
+        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. } | server::PlaylistOp::PushLyrics { .. } | server::PlaylistOp::PullLyrics { .. } | server::PlaylistOp::PhoneStatus { .. } | server::PlaylistOp::PullPhone { .. }) {
             self.pl_hold_until = Instant::now() + Duration::from_secs(8);
         }
         if let Some(s) = self.servers.iter().find(|s| s.kind == server::Kind::Jellyfin).cloned() {
@@ -3039,7 +3047,10 @@ impl WulfifyApp {
                         self.library.save();
                     }
                 }
-                server::PlaylistMsg::Offsets { mut map, order, devs, lyr } => {
+                server::PlaylistMsg::PhoneHost { ok, other } => self.on_phone_host(ok, other),
+                server::PlaylistMsg::Phone { dev, at, body } => self.on_phone_songs(dev, at, body),
+                server::PlaylistMsg::Offsets { mut map, order, devs, lyr, phones } => {
+                    self.on_phone_lists(phones);
                     self.sync_plays(&devs);
                     let (push, pull) = ownlyrics::compare(&lyr);
                     for o in push { self.push_pl(server::PlaylistOp::PushLyrics { key: o.key, at: o.at, body: o.text }); }
@@ -3801,18 +3812,21 @@ impl WulfifyApp {
         let rect = ui.max_rect();
         ui.painter().add(glass_shape(ctx, rect, 20.0));
         let is_albums = self.browse == Browse::Albums;
-        let q = self.search.to_lowercase();
+        let typed = search::Query::new(&self.search);
+        let q = typed.find.clone();
         struct Card { key: String, title: String, sub: String, img: Option<PathBuf> }
         let mut cards: Vec<Card> = Vec::new();
         if let Some(c) = &self.browse_cache {
             if is_albums {
                 for a in &c.albums {
                     if !q.is_empty() && !a.name.to_lowercase().contains(&q) && !a.artist.to_lowercase().contains(&q) { continue; }
+                    if typed.hides(&[&a.name, &a.artist]) { continue; }
                     cards.push(Card { key: a.key.clone(), title: a.name.clone(), sub: a.artist.clone(), img: a.cover.clone() });
                 }
             } else {
                 for a in &c.artists {
                     if !q.is_empty() && !a.key.contains(&q) { continue; }
+                    if typed.hides(&[&a.name]) { continue; }
                     let n = a.tracks.len();
                     cards.push(Card { key: a.key.clone(), title: a.name.clone(), sub: format!("{} song{}", n, if n == 1 { "" } else { "s" }), img: self.artist_image_path(&a.key).or_else(|| a.fallback.clone()) });
                 }
@@ -3950,6 +3964,7 @@ impl WulfifyApp {
                 }.save();
             }
         }
+        self.keep_import(true);
         self.remote_housekeeping(true);
         self.save_settings_if_changed(ctx);
         if self.plays_dirty { settings::save_plays(&self.plays); self.plays_dirty = false; }
@@ -4041,6 +4056,7 @@ impl eframe::App for WulfifyApp {
             self.hide_to_tray(ctx);
         }
         let really_closing = close_req && !to_tray;
+        if really_closing { self.keep_import(true); }
         self.poll_audio();
         self.poll_sync();
         self.ensure_remote();
@@ -4782,6 +4798,7 @@ impl eframe::App for WulfifyApp {
             let search_changed = self.search != self.last_search;
             if search_changed { self.last_search = self.search.clone(); }
             let query = self.search.to_lowercase();
+            let typed = search::Query::new(&self.search);
             let liked_only = self.liked_view && self.active_playlist.is_none();
             let dl_filter = self.dl_filter;
             // With "All" on, a search looks through the whole library, not just the page that is open.
@@ -4802,13 +4819,14 @@ impl eframe::App for WulfifyApp {
             self.view_at = Instant::now();
             let allowed: HashSet<std::path::PathBuf> = self.active_playlist.and_then(|p| self.library.playlists.get(p)).map(|p| p.tracks.iter().cloned().collect()).unwrap_or_default();
             let browse_allowed = self.browse_allowed();
+            let find = typed.find.as_str();
             let mut visible: Vec<usize> = self.library.tracks.iter().enumerate().filter(|(_, t)| {
                 let dl_ok = if global { true } else if self.dl_view { self.is_downloaded(&t.path) } else { match dl_filter { 1 => self.is_downloaded(&t.path), 2 => !self.is_downloaded(&t.path), _ => true } };
                 if !dl_ok { return false; }
                 let in_browse = global || browse_allowed.as_ref().map_or(true, |s| s.contains(&t.path));
                 let in_playlist = global || (in_browse && (self.active_playlist.is_none() || allowed.contains(&t.path)) && (!liked_only || self.library.liked.contains_key(&t.path)));
-                let matches = query.is_empty() || t.title.to_lowercase().contains(&query) || t.artist.to_lowercase().contains(&query) || t.album.to_lowercase().contains(&query) || (!server::is_remote(&t.path) && t.path.to_string_lossy().to_lowercase().contains(&query));
-                in_playlist && matches
+                let matches = find.is_empty() || t.title.to_lowercase().contains(find) || t.artist.to_lowercase().contains(find) || t.album.to_lowercase().contains(find) || (!server::is_remote(&t.path) && t.path.to_string_lossy().to_lowercase().contains(find));
+                in_playlist && matches && !typed.hides(&[&t.title, &t.artist, &t.album, &t.album_artist])
             }).map(|(i, _)| i).collect();
             visible.sort_by(|a, b| {
                 let ta = &self.library.tracks[*a]; let tb = &self.library.tracks[*b];

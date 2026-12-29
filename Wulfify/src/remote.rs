@@ -47,6 +47,13 @@ fn nanos() -> u128 {
         .unwrap_or(1)
 }
 
+// This PC's own name, as Windows shows it.
+pub(crate) fn machine_name() -> String {
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "PC".to_string());
+    let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
+    if host.is_empty() { "PC".to_string() } else { host }
+}
+
 // A random id that is created once per installation and stored in the data folder.
 pub(crate) fn machine_id() -> String {
     let file = data_dir().map(|d| d.join("device_id.txt"));
@@ -85,11 +92,7 @@ pub fn init_identity() -> (Device, Option<TcpListener>) {
     if lock.is_none() {
         slot = (nanos() % 900) as u16 + 100;
     }
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "PC".to_string());
-    let host: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
-    let host = if host.is_empty() { "PC".to_string() } else { host };
+    let host = machine_name();
     let name = if slot == 0 { format!("Wulfify ({host})") } else { format!("Wulfify ({host}) #{}", slot + 1) };
     (Device { id: format!("wulfify-{machine}-{slot}"), name }, lock)
 }

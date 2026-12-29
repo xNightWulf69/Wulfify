@@ -7,7 +7,7 @@
 use serde_json::Value;
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Want {
     pub title: String,
     // Comma-separated, like the tags of the library.
@@ -373,12 +373,20 @@ pub fn have(w: &Key, lib: &Key) -> Have {
 }
 
 // What speaks against a YouTube result being the wanted song. Empty = it is good.
+// Is `part` somewhere in `all`? A * stands for one letter, but most of it has to be real letters.
+fn holds(all: &str, part: &str) -> bool {
+    if all.contains(part) { return true; }
+    let (a, p): (Vec<char>, Vec<char>) = (all.chars().collect(), part.chars().collect());
+    if p.len() < 4 || !(all.contains('*') || part.contains('*')) { return false; }
+    a.windows(p.len()).any(|w| w.iter().zip(&p).all(|(x, y)| x == y || *x == '*' || *y == '*') && w.iter().zip(&p).filter(|(x, y)| x == y && **x != '*').count() * 2 >= p.len())
+}
+
 pub fn doubt(w: &Key, title: &str, channel: &str, dur: f64) -> &'static str {
     let g = Key::new(title, channel, dur);
     // Regular videos are often called "Artist - Title" or "Title by Artist".
     let p = plain(title);
     let named = w.artists.iter().any(|a| a.len() >= 3 && p.replace(' ', "").contains(a.as_str()));
-    let eq = w.title.eq(&g.title) || (named && w.title.short.len() >= 2 && g.title.full.contains(&w.title.short));
+    let eq = w.title.eq(&g.title) || (named && w.title.short.len() >= 2 && holds(&g.title.full, &w.title.short));
     let artist = named || artists_meet(&w.artists, &g.artists);
     // Without any artist to go by, the title decides (the search was for the artist too).
     let no_artist = channel.trim().is_empty() || w.artists.is_empty();
@@ -393,6 +401,14 @@ pub fn doubt(w: &Key, title: &str, channel: &str, dur: f64) -> &'static str {
 }
 
 // Which of several results fits best, higher is better.
+// Another upload to take the sound from, when YouTube does not give out the one that was picked: the same song,
+// about as long, and not a censored version.
+pub fn same_sound(w: &Want, title: &str, channel: &str, dur: f64) -> bool {
+    let (p, want) = (plain(title), plain(&w.title));
+    let cut = ["clean", "censored", "radio edit", "edited"].iter().any(|c| has_word(&p, c) && !has_word(&want, c));
+    !cut && doubt(&Key::of(w), title, channel, dur).is_empty() && (w.dur <= 0.0 || dur <= 0.0 || (w.dur - dur).abs() <= 10.0)
+}
+
 pub fn score(w: &Key, title: &str, channel: &str, dur: f64) -> f64 {
     let g = Key::new(title, channel, dur);
     let mut s = if w.title.eq(&g.title) { 40.0 } else if w.title.near(&g.title) { 26.0 } else { 0.0 };
@@ -407,7 +423,7 @@ pub fn score(w: &Key, title: &str, channel: &str, dur: f64) -> f64 {
 // One song of a YouTube Music search. yt-dlp's list of results only has the titles; the artist, album and
 // length, which are needed to tell whether it is the right song, are in the answer itself.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Hit { pub id: String, pub title: String, pub artist: String, pub album: String, pub dur: f64 }
+pub struct Hit { pub id: String, pub title: String, pub artist: String, pub album: String, pub dur: f64, pub explicit: bool }
 
 pub fn music_search(query: &str) -> Result<Vec<Hit>, String> {
     let body = serde_json::json!({
@@ -463,7 +479,8 @@ pub fn parse_music(v: &Value) -> Vec<Hit> {
         if artist.is_empty() {
             if let Some(g) = groups.iter().map(|g| clean(g)).find(|g| !g.is_empty() && g != "Song" && g != "Video" && clock(g).is_none()) { artist.push(g); }
         }
-        out.push(Hit { id, title, artist: artist.join(", "), album, dur });
+        let explicit = r.get("badges").map_or(false, |b| b.to_string().contains("EXPLICIT"));
+        out.push(Hit { id, title, artist: artist.join(", "), album, dur, explicit });
     }
     out
 }

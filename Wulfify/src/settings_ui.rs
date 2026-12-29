@@ -158,7 +158,7 @@ impl WulfifyApp {
                 self.start_sync(s);
             } else { self.toast("Enter an address and a username first"); }
         }
-        if let Some(id) = sync { if let Some(s) = self.servers.iter().find(|s| s.id == id).cloned() { self.start_sync(s); } }
+        if let Some(id) = sync { if let Some(s) = self.servers.iter().find(|s| s.id == id).cloned() { self.scan_and_sync(s); } }
         if let Some(id) = remove { self.remove_server(&id); }
     }
 
