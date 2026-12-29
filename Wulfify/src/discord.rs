@@ -5,11 +5,14 @@
 // https://discord.com/developers/applications and paste its Application ID in Settings > App.
 //
 // Album covers have to be a public web address that Discord's image service can fetch. With an ImgBB
-// API key (free account, Settings > App), your own cover (the one Wulfify shows) is shrunk to 512 px and
+// API key (free account, Settings > Discord), your own cover (the one Wulfify shows) is shrunk to 256 px and
 // uploaded once to ImgBB; the link is remembered in discord_covers.json in the data folder, so each
 // album is uploaded only once, ever. Without a key, or if that fails, the cover is looked up on Deezer
 // by artist and album, and failing that the application's icon is shown. (catbox.moe was tried first:
 // its links open in a browser but Discord cannot load them.) Only cover pictures are uploaded.
+//
+// Covers are found in the background, the next song's ahead of time. The status waits a few seconds for one
+// that is on its way, and is sent again when it comes later; one that failed is tried again after a while.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -36,6 +39,10 @@ pub enum Cmd {
     SetClient(String),
     // ImgBB API key for uploading your own covers (empty = Deezer covers).
     SetImgbb(String),
+    // The song after this one, to have its cover ready.
+    Next(Presence),
+    // A cover search is finished: what it was for, and the address (true: your own, worth remembering).
+    Found(String, Option<(String, bool)>),
 }
 
 pub struct Discord {
@@ -44,14 +51,25 @@ pub struct Discord {
     client: String,
     imgbb: String,
     sent_at: Instant,
+    next_for: String,
 }
 
 impl Discord {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || worker(rx));
-        Discord { tx, last: None, client: String::new(), imgbb: String::new(), sent_at: Instant::now() - Duration::from_secs(60) }
+        let back = tx.clone();
+        std::thread::spawn(move || worker(rx, back));
+        Discord { tx, last: None, client: String::new(), imgbb: String::new(), sent_at: Instant::now() - Duration::from_secs(60), next_for: String::new() }
     }
+
+    // Once for every song that starts: is it time to pass on the one after it (`next`)?
+    pub fn wants_next(&mut self, song: &str) -> bool {
+        if self.next_for == song { return false; }
+        self.next_for = song.to_string();
+        true
+    }
+
+    pub fn next(&mut self, p: Presence) { let _ = self.tx.send(Cmd::Next(p)); }
 
     // Called every frame with what is playing; only changes are sent (and the progress is re-sent
     // after seeking, since the start time moves).
@@ -69,7 +87,7 @@ impl Discord {
             self.sent_at = Instant::now() - Duration::from_secs(60);
         }
         let changed = match (&self.last, &p) {
-            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.album != b.album || a.spotify != b.spotify || (a.start_ms - b.start_ms).abs() > 3000,
+            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.album != b.album || a.spotify != b.spotify || a.cover != b.cover || (a.start_ms - b.start_ms).abs() > 3000,
             (None, None) => false,
             _ => true,
         };
@@ -82,58 +100,127 @@ impl Discord {
     }
 }
 
-fn worker(rx: Receiver<Cmd>) {
+// What is known about covers' public addresses.
+#[derive(Default)]
+struct Covers {
+    // Found this session, and the own covers uploaded before (discord_covers.json).
+    known: HashMap<String, String>,
+    uploaded: HashMap<String, String>,
+    busy: std::collections::HashSet<String>,
+    // How often it failed, and when last.
+    failed: HashMap<String, (u32, Instant)>,
+}
+
+impl Covers {
+    fn get(&self, k: &str) -> Option<&String> { self.known.get(k).or_else(|| self.uploaded.get(k)) }
+
+    // Should a search for it start now? After a failure: 15 seconds later, a minute, and then every five.
+    fn start(&mut self, k: &str, now: Instant) -> bool {
+        if self.get(k).is_some() || self.busy.contains(k) { return false; }
+        if let Some((n, at)) = self.failed.get(k) {
+            let wait = match n { 1 => 15, 2 => 60, _ => 300 };
+            if now.saturating_duration_since(*at) < Duration::from_secs(wait) { return false; }
+        }
+        self.busy.insert(k.to_string());
+        true
+    }
+
+    // Returns true when the list of uploads changed.
+    fn done(&mut self, k: String, r: Option<(String, bool)>, now: Instant) -> bool {
+        self.busy.remove(&k);
+        match r {
+            Some((u, own)) => {
+                self.failed.remove(&k);
+                if own { self.uploaded.insert(k, u); } else { self.known.insert(k, u); }
+                own
+            }
+            None => { let n = self.failed.get(&k).map_or(0, |f| f.0) + 1; self.failed.insert(k, (n, now)); false }
+        }
+    }
+}
+
+// Your own cover when there is an ImgBB key, otherwise Deezer's. Without an album the song counts, or every
+// such song of an artist would get the same picture.
+fn cover_key(p: &Presence, imgbb: &str) -> String {
+    if let Some(path) = p.cover.as_ref().filter(|c| c.is_file() && !imgbb.trim().is_empty()) { return format!("imgbb|{}", path.to_string_lossy()); }
+    let of = if p.album.trim().is_empty() { format!("/{}", p.title) } else { p.album.clone() };
+    format!("{}|{}", p.artist, of).to_lowercase()
+}
+
+fn find_cover(covers: &mut Covers, p: &Presence, imgbb: &str, back: &Sender<Cmd>) {
+    let k = cover_key(p, imgbb);
+    if !covers.start(&k, Instant::now()) { return; }
+    let (p, key, back) = (p.clone(), imgbb.trim().to_string(), back.clone());
+    std::thread::spawn(move || {
+        let own = p.cover.as_ref().filter(|_| k.starts_with("imgbb|")).and_then(|c| upload_cover(c, &key));
+        let r = match own { Some(u) => Some((u, true)), None => deezer_cover(&p.artist, &p.album, &p.title).map(|u| (u, false)) };
+        let _ = back.send(Cmd::Found(k, r));
+    });
+}
+
+fn worker(rx: Receiver<Cmd>, back: Sender<Cmd>) {
     let mut client = String::new();
     let mut imgbb = String::new();
     let mut want: Option<Presence> = None;
+    // When the song in `want` came in.
+    let mut since = Instant::now();
+    let mut next: Option<Presence> = None;
     let mut dirty = false;
+    let mut waiting = false;
     let mut pipe: Option<std::fs::File> = None;
     let mut next_try = Instant::now();
-    let mut covers: HashMap<String, String> = HashMap::new();
-    let mut uploaded: HashMap<String, String> = load_uploads();
-    // Covers that failed to upload this session (not tried again until Wulfify restarts).
-    let mut upload_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut covers = Covers { uploaded: load_uploads(), ..Default::default() };
+    // The cover the status was last sent with.
+    let mut sent_cover = String::new();
     loop {
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Cmd::Set(p)) => { want = p; dirty = true; }
-            Ok(Cmd::SetClient(c)) => { client = c; pipe = None; dirty = true; next_try = Instant::now(); }
-            Ok(Cmd::SetImgbb(k)) => { imgbb = k; dirty = true; }
+        let mut cmds = Vec::new();
+        match rx.recv_timeout(if waiting { Duration::from_millis(250) } else { Duration::from_secs(5) }) {
+            Ok(c) => cmds.push(c),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        // Take the newest command only.
-        while let Ok(c) = rx.try_recv() {
+        while let Ok(c) = rx.try_recv() { cmds.push(c); }
+        for c in cmds {
             match c {
-                Cmd::Set(p) => { want = p; dirty = true; }
-                Cmd::SetClient(c) => { client = c; pipe = None; dirty = true; }
+                Cmd::Set(p) => {
+                    let same = matches!((&want, &p), (Some(a), Some(b)) if a.title == b.title && a.artist == b.artist && a.album == b.album);
+                    if !same { since = Instant::now(); }
+                    want = p;
+                    dirty = true;
+                }
+                Cmd::SetClient(c) => { client = c; pipe = None; dirty = true; next_try = Instant::now(); }
                 Cmd::SetImgbb(k) => { imgbb = k; dirty = true; }
+                Cmd::Next(p) => next = Some(p),
+                Cmd::Found(k, r) => if covers.done(k, r, Instant::now()) { save_uploads(&covers.uploaded); },
             }
         }
+        waiting = false;
         if client.trim().is_empty() { pipe = None; continue; }
+        // The cover of this song first, then the next one's.
+        let mut cover = String::new();
+        if let Some(p) = &want {
+            find_cover(&mut covers, p, &imgbb, &back);
+            let k = cover_key(p, &imgbb);
+            match covers.get(&k) {
+                Some(u) => cover = u.clone(),
+                None => waiting = covers.busy.contains(&k) && since.elapsed() < Duration::from_secs(6),
+            }
+            if !waiting {
+                if let Some(n) = next.take() { find_cover(&mut covers, &n, &imgbb, &back); }
+                // It came after the status was sent.
+                if !dirty && cover != sent_cover { dirty = true; }
+            }
+        }
         if pipe.is_none() {
-            if want.is_none() || Instant::now() < next_try { continue; }
+            if want.is_none() || Instant::now() < next_try { waiting = false; continue; }
             pipe = connect(client.trim());
-            if pipe.is_none() { next_try = Instant::now() + Duration::from_secs(20); continue; }
+            if pipe.is_none() { waiting = false; next_try = Instant::now() + Duration::from_secs(20); continue; }
             dirty = true;
         }
-        if !dirty { continue; }
+        // Sent without its cover, Discord would show the logo first.
+        if !dirty || waiting { continue; }
+        sent_cover = if want.is_some() { cover.clone() } else { String::new() };
         let activity = want.as_ref().map(|p| {
-            // Own cover first (uploaded once), then Deezer.
-            let mut cover = String::new();
-            if let Some(path) = p.cover.as_ref().filter(|c| c.is_file() && !imgbb.trim().is_empty()) {
-                let k = format!("imgbb|{}", path.to_string_lossy());
-                if let Some(u) = uploaded.get(&k) { cover = u.clone(); }
-                else if !upload_failed.contains(&k) {
-                    match upload_cover(path, imgbb.trim()) {
-                        Some(u) => { uploaded.insert(k, u.clone()); save_uploads(&uploaded); cover = u; }
-                        None => { upload_failed.insert(k); }
-                    }
-                }
-            }
-            if cover.is_empty() {
-                let key = format!("{}|{}", p.artist.to_lowercase(), p.album.to_lowercase());
-                cover = covers.entry(key).or_insert_with(|| deezer_cover(&p.artist, &p.album, &p.title).unwrap_or_default()).clone();
-            }
             let mut assets = serde_json::json!({});
             if !cover.is_empty() {
                 assets["large_image"] = serde_json::Value::String(cover);
@@ -229,10 +316,11 @@ fn save_uploads(m: &HashMap<String, String>) {
     }
 }
 
-// Shrinks the cover to 512 px (about 50 KB as JPEG) and uploads it to ImgBB; returns its direct address.
+// Shrinks the cover to 256 px and uploads it to ImgBB; returns its direct address. Discord shows covers small,
+// so that is plenty, and a small picture is up in a moment.
 fn upload_cover(path: &std::path::Path, key: &str) -> Option<String> {
     let img = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
-    let img = img.thumbnail(512, 512);
+    let img = img.thumbnail(256, 256);
     let mut jpg = Vec::new();
     let jenc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85);
     image::DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(jenc).ok()?;
@@ -250,7 +338,13 @@ fn upload_cover(path: &std::path::Path, key: &str) -> Option<String> {
         .into_json().ok()?;
     let data = v.get("data")?;
     let u = data.get("image").and_then(|i| i.get("url")).or_else(|| data.get("url"))?.as_str()?.to_string();
-    if u.starts_with("https://") { Some(u) } else { None }
+    if !u.starts_with("https://") { return None; }
+    // Discord fetches the picture as soon as it gets the address, and keeps showing the logo if that is too early.
+    for _ in 0..4 {
+        if ureq::get(&u).timeout(Duration::from_secs(8)).call().is_ok() { break; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Some(u)
 }
 
 // A public cover address from Deezer for the album (or the song when the album is not found).

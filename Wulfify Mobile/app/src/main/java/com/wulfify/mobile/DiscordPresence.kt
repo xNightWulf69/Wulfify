@@ -104,8 +104,11 @@ object DiscordPresence {
     private var last: Want? = null
     private var shown = false
     private var sentAt = 0L
-    private val covers = HashMap<String, String>()
-    private val coverBusy = HashSet<String>()
+    private val covers = DiscordCovers({ File(Store.app.filesDir, "discord_covers.json") }, Store.scope) { sentAt = 0L }
+    // The song the status is about, and since when: a cover that is on its way gets a moment to arrive.
+    private var songKey = ""
+    private var songAt = 0L
+    private var aheadKey = ""
 
     // Tells the PC (through the server's shared preferences) whether the phone sets its own status.
     private var toldPc: Boolean? = null
@@ -137,7 +140,16 @@ object DiscordPresence {
         val now = System.currentTimeMillis()
         val start = now - (Engine.posShown * 1000).toLong()
         val dur = if (Engine.duration > 0) Engine.duration else t.dur
-        val cover = coverFor(t)
+        if (t.key != songKey) { songKey = t.key; songAt = now }
+        val k = coverKey(t)
+        findCover(t, k)
+        // The next songs' covers, so they are ready when those songs start.
+        val next = Engine.queueList.take(2)
+        val ahead = next.joinToString("|") { it.key }
+        if (ahead != aheadKey && !covers.coming(k)) { aheadKey = ahead; next.forEach { findCover(it, coverKey(it)) } }
+        val cover = covers.get(k)
+        // Without this Discord showed the app's logo first and the cover a few seconds later, or not at all.
+        if (cover == null && covers.coming(k) && now - songAt < 6000) return
         val button = if (Store.settings.discordSpotify) spotifySearch(t.title, t.artist) else ""
         val w = Want(t.title, t.artist, t.album, start, start + (dur.coerceAtLeast(1.0) * 1000).toLong(), cover, button)
         val l = last
@@ -178,29 +190,35 @@ object DiscordPresence {
         return if (x.isEmpty()) "" else x.padEnd(2, ' ')
     }
 
-    // A public picture address for the cover: your own cover uploaded once to ImgBB when a key is set,
-    // otherwise Deezer's. Looked up in the background; the status is sent again once it is known.
-    private fun coverFor(t: Track): String? {
+    // Your own cover when there is an ImgBB key, otherwise Deezer's. Without an album the song counts, or every
+    // such song of an artist would get the same picture.
+    private fun coverKey(t: Track): String =
+        if (imgbb().isNotEmpty() && t.coverId.isNotEmpty()) "imgbb|${t.serverId}|${t.coverId}"
+        else "dz|${t.artist.lowercase()}|${t.album.ifBlank { "/" + t.title }.lowercase()}"
+
+    private fun findCover(t: Track, k: String) {
         val key = imgbb()
-        val k = if (key.isNotEmpty() && t.coverId.isNotEmpty()) "imgbb|${t.serverId}|${t.coverId}" else "dz|${t.artist.lowercase()}|${t.album.lowercase()}"
-        covers[k]?.let { return it.ifEmpty { null } }
-        if (coverBusy.add(k)) {
-            Store.scope.launch {
-                val url = withContext(Dispatchers.IO) {
-                    runCatching {
-                        (if (k.startsWith("imgbb|")) upload(t, key) else null) ?: deezer(t.artist, t.album, t.title)
-                    }.getOrNull()
-                }
-                covers[k] = url ?: ""
-                coverBusy.remove(k)
-                sentAt = 0L
-            }
+        covers.want(k) {
+            val own = k.startsWith("imgbb|")
+            val up = if (own) runCatching { upload(t, key) }.getOrNull() else null
+            if (up != null) DiscordCovers.Found(up, true)
+            else deezer(t.artist, t.album, t.title)?.let { DiscordCovers.Found(it, !own) }
         }
-        return null
+    }
+
+    // Discord shows covers small, so this is plenty, and a small picture is up in a moment.
+    private const val COVER_PX = 256
+
+    // Discord fetches the picture as soon as it gets the address, and keeps showing the logo if that is too early.
+    private fun waitUntilUp(url: String) {
+        repeat(4) {
+            if (runCatching { Http.client.newCall(Request.Builder().url(url).build()).execute().use { it.isSuccessful } }.getOrDefault(false)) return
+            Thread.sleep(500)
+        }
     }
 
     private fun coverBytes(t: Track): ByteArray? {
-        val src = Media.cover(t, 512) ?: return null
+        val src = Media.cover(t, COVER_PX) ?: return null
         return when {
             src.startsWith("http") -> Http.getBytes(src)
             src.startsWith("file://") -> File(Uri.parse(src).path ?: return null).takeIf { it.exists() }?.readBytes()
@@ -211,7 +229,7 @@ object DiscordPresence {
     private fun upload(t: Track, key: String): String? {
         val raw = coverBytes(t) ?: return null
         val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return null
-        val scale = minOf(1f, 512f / maxOf(bmp.width, bmp.height))
+        val scale = minOf(1f, COVER_PX.toFloat() / maxOf(bmp.width, bmp.height))
         val small = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true) else bmp
         val out = ByteArrayOutputStream()
         small.compress(Bitmap.CompressFormat.JPEG, 85, out)
@@ -222,7 +240,7 @@ object DiscordPresence {
         val txt = Http.client.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null } ?: return null
         val data = JSONObject(txt).optJSONObject("data") ?: return null
         val u = data.optJSONObject("image")?.optString("url")?.takeIf { it.isNotEmpty() } ?: data.optString("url")
-        return u.takeIf { it.startsWith("https://") }
+        return u.takeIf { it.startsWith("https://") }?.also { waitUntilUp(it) }
     }
 
     private fun deezer(artist: String, album: String, title: String): String? {

@@ -176,6 +176,15 @@ impl WulfifyApp {
                 })
         } else { None };
         let key = self.discord_imgbb.trim().to_string();
+        // Once per song: the next one, so its cover is ready when it starts.
+        if let Some(now) = &p {
+            if self.playing && self.discord.wants_next(&format!("{}|{}", now.title, now.artist)) {
+                let next = self.peek_next().and_then(|i| self.library.tracks.get(i)).map(|t| discord::Presence {
+                    title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), start_ms: 0, end_ms: 0, cover: t.cover_path.clone(), spotify: false,
+                });
+                if let Some(n) = next { self.discord.next(n); }
+            }
+        }
         self.discord.update(&client, &key, p);
     }
 

@@ -393,6 +393,12 @@ the gear menu at the top right of the lyrics page.
   target\, can be deleted at any time. (target\release\build\...\out only holds the exe icon and file
   details made while building; nothing runs from it.)
 
+### 0.7.1
+
+- Discord covers (discord.rs): found in the background and the next song's ahead of time; the status is sent again when
+  the cover comes in later (a cover that loaded after the song started was never passed on); it waits up to 6 seconds
+  for one that is on its way instead of showing the logo; a failed one is tried again. Uploads are 256 px.
+
 ### 0.7.0
 
 - Seek bar: songs are opened with their file size (Decoder::try_from), so jumping back works in every format.

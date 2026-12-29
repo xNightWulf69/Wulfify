@@ -244,6 +244,12 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
   (no more empty square), titles and artists slide up and fade, the lyrics cross-fade and the queue
   slides up as the song that started leaves it.
 
+## 0.7.1
+
+- Discord covers (DiscordCovers.kt): addresses are kept in discord_covers.json, so a cover is uploaded once instead
+  of after every start; the next two songs' covers are found ahead; a failed one is tried again after a while; the
+  status waits up to 6 seconds for a cover that is on its way instead of showing the logo first. Uploads are 256 px.
+
 ## 0.7.0
 
 - Playback errors (Engine.onTrouble): the same song is tried again at the same place (three times for a
