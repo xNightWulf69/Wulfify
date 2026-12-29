@@ -6,6 +6,10 @@
 // - Hovered: grows smoothly into the full controls (seek bar, volume, previous / play / next,
 //   shuffle, repeat, heart) and shrinks back when the mouse leaves.
 // - Hidden while a fullscreen app is in front (unless "keep over fullscreen" is on).
+// - Can be moved left or right, and to the bottom edge. There it either stands on the taskbar (the same
+//   shape upside down) or sits inside it as a rounded pill, a little lower than the taskbar and centred in
+//   its height. When a fullscreen or borderless app covers the taskbar, both change into the flat-edged
+//   shape on the edge of the screen, and back again afterwards.
 //
 // The window itself never changes size: it is always as big as the open notch, and its outline
 // (a window region) is set to the notch shape of the moment. That makes the open/close animation
@@ -27,7 +31,12 @@ const OPEN: (f32, f32, f32) = (444.0, 160.0, 28.0);
 const SLIM: (f32, f32, f32) = (226.0, 28.0, 13.0);
 const HIDDEN: (f32, f32, f32) = (220.0, 0.0, 0.0);
 const HOTSPOT_H: f32 = 6.0;
-const WIN: egui::Vec2 = egui::vec2(444.0 + 2.0 * EAR, 160.0);
+// Inside the taskbar: width, and the space left above and below it.
+const DOCK_W: f32 = 236.0;
+const DOCK_PAD: f32 = 4.0;
+// Room for the open island standing on a taskbar.
+const WIN: egui::Vec2 = egui::vec2(444.0 + 2.0 * EAR, 160.0 + 90.0);
+const MORPH_SECS: f32 = 0.32;
 const OPEN_SECS: f32 = 0.30;
 const FILL: egui::Color32 = egui::Color32::from_rgb(10, 10, 14);
 
@@ -41,7 +50,7 @@ pub struct IslandState {
     seek_drag: Option<f32>,
     find_tries: u32,
     shown: bool,
-    outline_key: (i32, i32, i32, i32),
+    outline_key: [i32; 9],
     // Hidden with the hotkey, a right-click or the tray menu, until shown again.
     pub(crate) user_hidden: bool,
     // Song change: the song shown (cover, title, artist), the one before it, and when it changed.
@@ -54,11 +63,17 @@ pub struct IslandState {
     last_track: Option<crate::library::Track>,
     no_track_at: Option<Instant>,
     paused_at: Option<Instant>,
+    // The taskbar can be seen, its height (pixels), and when that was last looked at.
+    taskbar: bool,
+    taskbar_px: i32,
+    taskbar_check: Instant,
+    // Shown until then even while paused (its place is being changed in Settings).
+    pub(crate) peek_until: Option<Instant>,
 }
 
 impl Default for IslandState {
     fn default() -> Self {
-        Self { hwnd: 0, expanded: false, left_at: None, fg_check: Instant::now() - Duration::from_secs(5), fullscreen: false, wulfify_front: false, seek_drag: None, find_tries: 0, shown: false, outline_key: (-1, -1, -1, -1), user_hidden: false, song: None, prev_song: None, song_at: None, last_track: None, no_track_at: None, paused_at: None }
+        Self { hwnd: 0, expanded: false, left_at: None, fg_check: Instant::now() - Duration::from_secs(5), fullscreen: false, wulfify_front: false, seek_drag: None, find_tries: 0, shown: false, outline_key: [-1; 9], user_hidden: false, song: None, prev_song: None, song_at: None, last_track: None, no_track_at: None, paused_at: None, taskbar: false, taskbar_px: 0, taskbar_check: Instant::now() - Duration::from_secs(5), peek_until: None }
     }
 }
 
@@ -89,6 +104,18 @@ impl WulfifyApp {
             if fs && self.island_over_fs && self.island.shown { winsys::keep_on_top(self.island.hwnd); }
         }
 
+        // Where the taskbar is matters only at the bottom. Inside the taskbar, both want to be the topmost
+        // window and the taskbar wins when it is clicked, so the island is put back on top right after.
+        let bottom = self.island_bottom;
+        let inside = bottom && self.island_over_taskbar;
+        if bottom && self.island.taskbar_check.elapsed() >= Duration::from_millis(if inside { 110 } else { 250 }) {
+            self.island.taskbar_check = Instant::now();
+            let tb = winsys::taskbar_height(self.island_x > 0.5);
+            self.island.taskbar = tb.is_some();
+            if let Some(px) = tb { self.island.taskbar_px = px; }
+            if inside && self.island.shown && self.island.taskbar { winsys::keep_on_top(self.island.hwnd); }
+        }
+
         const GAP: Duration = Duration::from_millis(600);
         let track = match self.now_track() {
             Some(t) => { self.island.last_track = Some(t.clone()); self.island.no_track_at = None; Some(t) }
@@ -102,7 +129,8 @@ impl WulfifyApp {
         let visible = track.is_some() && !self.island.fullscreen && !self.island.user_hidden;
         if !visible { self.island.expanded = false; self.island.left_at = None; self.island.seek_drag = None; }
         let expanded = self.island.expanded;
-        let playing = if self.playing { self.island.paused_at = None; true } else {
+        let peek = self.island.peek_until.map_or(false, |t| Instant::now() < t);
+        let playing = if self.playing || peek { self.island.paused_at = None; true } else {
             let at = *self.island.paused_at.get_or_insert_with(Instant::now);
             at.elapsed() < Duration::from_millis(350)
         };
@@ -129,12 +157,25 @@ impl WulfifyApp {
         let mut seek_drag = self.island.seek_drag;
         let mut ppp = 1.0_f32;
         let cur_vol = self.vol();
-        let (mut t_open, mut t_play) = (0.0_f32, 0.0_f32);
+        let (mut t_open, mut t_play, mut t_bar, mut t_in) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let mut place = Place { bottom, x: self.island_x.clamp(0.0, 1.0), lift: 0.0, d: 0.0, dock_h: 40.0, win_h: WIN.y };
         ctx.show_viewport_immediate(id, builder, |ictx, _class| {
             crate::pointer_hand(ictx);
             ppp = ictx.pixels_per_point();
+            place.win_h = ictx.screen_rect().height();
             t_open = ictx.animate_bool_with_time(egui::Id::new("island_open"), expanded, OPEN_SECS);
             t_play = ictx.animate_bool_with_time(egui::Id::new("island_playing"), playing, 0.25);
+            // How far the taskbar is up, and how far the island is the pill inside it. Everything about its
+            // shape and place follows from these, so every change between them is one smooth movement.
+            t_bar = ictx.animate_bool_with_time(egui::Id::new("island_taskbar_up"), bottom && self.island.taskbar, MORPH_SECS);
+            t_in = ictx.animate_bool_with_time(egui::Id::new("island_inside"), inside, MORPH_SECS);
+            if bottom {
+                let bar_h = if self.island.taskbar_px > 0 { (self.island.taskbar_px as f32 / ppp).min(88.0) } else { 48.0 };
+                let (b, n) = (ease(t_bar), ease(t_in));
+                place.lift = bar_h * b * (1.0 - n);
+                place.d = b * n;
+                place.dock_h = (bar_h - 2.0 * DOCK_PAD).max(24.0);
+            }
             if !visible { return; }
             hovered = ictx.input(|i| i.pointer.hover_pos().is_some());
             // Right-click hides it (the hotkey or the tray menu brings it back).
@@ -146,21 +187,17 @@ impl WulfifyApp {
             }
             let Some(t) = track.as_ref() else { return; };
             let (e, ep) = (ease(t_open), ease(t_play));
-            let (bw, bh, br) = body_dims(e, ep);
+            let body = shape(e, ep, &place);
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ictx, |ui| {
-                let full = ictx.screen_rect();
-                if bh >= 1.0 {
-                    let body = egui::Rect::from_min_size(egui::pos2(full.center().x - bw / 2.0, full.top()), egui::vec2(bw, bh));
-                    paint_notch(ui.painter(), body, br);
-                }
+                if body.h >= 1.0 { paint_body(ui.painter(), &body, &place); }
                 // The cover, title, artist and equaliser are the same objects in both states: they move and
                 // grow from their slim places into their open places (and back) as the notch opens.
                 // Everything else (heart, volume, seek bar, buttons) fades in once there is room for it.
-                let slim = egui::Rect::from_min_size(egui::pos2(full.center().x - SLIM.0 / 2.0, full.top()), egui::vec2(SLIM.0, SLIM.1));
-                let panel = egui::Rect::from_min_size(egui::pos2(full.center().x - OPEN.0 / 2.0, full.top()), egui::vec2(OPEN.0, OPEN.1));
+                let slim = shape(0.0, 1.0, &place).rect(&place);
+                let panel = shape(1.0, 1.0, &place).rect(&place);
                 let shared_a = lerp(ep, 1.0, e);
                 if shared_a > 0.01 {
-                    ui.scope(|ui| { ui.set_opacity(shared_a); self.island_shared(ictx, ui, t, slim, panel, e, ep); });
+                    ui.scope(|ui| { ui.set_opacity(shared_a); self.island_shared(ictx, ui, t, slim, panel, e, ep, place.d); });
                 }
                 let open_a = ((e - 0.5) / 0.5).clamp(0.0, 1.0);
                 if open_a > 0.01 {
@@ -171,28 +208,31 @@ impl WulfifyApp {
         self.island.seek_drag = seek_drag;
         if hide_now { self.toggle_island_hidden(); }
 
-        // Window handle: styled once (no focus, no taskbar), then kept centred at the top.
+        // Window handle: styled once (no focus, no taskbar), then kept at its place.
         if self.island.hwnd == 0 && self.island.find_tries < 600 {
             self.island.find_tries += 1;
             self.island.hwnd = winsys::find_window(TITLE);
             if self.island.hwnd != 0 { winsys::style_island(self.island.hwnd); }
         }
-        if visible { winsys::place_top_center(self.island.hwnd); }
+        if visible { winsys::place_island(self.island.hwnd, self.island_x, bottom); }
 
-        // Window outline = the notch shape of this frame (or the thin hover strip when nothing shows).
-        let (e, ep) = (ease(t_open), ease(t_play));
-        let (bw, bh, br) = body_dims(e, ep);
-        let key = ((bw * ppp).round() as i32, (bh * ppp).round() as i32, (br * ppp).round() as i32, (ppp * 100.0) as i32);
+        // Window outline = the island's shape of this frame (or the thin hover strip when nothing shows).
+        let s = shape(ease(t_open), ease(t_play), &place);
+        let q = |v: f32| (v * ppp).round() as i32;
+        let key = [q(s.left), q(s.w), q(s.h), q(s.far), q(s.near), q(s.ear), q(s.off), (ppp * 100.0) as i32, if bottom { q(place.win_h) } else { 0 }];
         if self.island.hwnd != 0 && key != self.island.outline_key {
             self.island.outline_key = key;
-            let left = (WIN.x - bw) / 2.0;
-            let pts: Vec<egui::Pos2> = if bh < 2.0 {
-                let l = (WIN.x - HIDDEN.0) / 2.0;
-                vec![egui::pos2(l, 0.0), egui::pos2(l + HIDDEN.0, 0.0), egui::pos2(l + HIDDEN.0, HOTSPOT_H), egui::pos2(l, HOTSPOT_H)]
+            let pts = if s.h < 2.0 {
+                let y = lerp(place.lift, 0.0, place.d);
+                vec![egui::pos2(s.left, y), egui::pos2(s.left + s.w, y), egui::pos2(s.left + s.w, y + HOTSPOT_H), egui::pos2(s.left, y + HOTSPOT_H)]
             } else {
-                notch_outline(left, bw, bh, br)
+                // The rounded pill's window is cut a pixel outside the drawing, so its smoothed edge is kept all
+                // the way round. Cut exactly along it, the lowest rows went missing and its underside looked flat.
+                let a = 1.5 / ppp * place.d;
+                outline(&Shape { left: s.left - a, w: s.w + 2.0 * a, h: s.h + 2.0 * a, off: s.off - a, near: if s.near > 0.0 { s.near + a } else { 0.0 }, far: s.far + a, ear: s.ear })
             };
-            let px: Vec<(i32, i32)> = pts.iter().map(|p| ((p.x * ppp).round() as i32, (p.y * ppp).round() as i32)).collect();
+            // The points count from the edge of the screen: down from the top, or up from the bottom.
+            let px: Vec<(i32, i32)> = pts.iter().map(|p| (q(p.x), q(if bottom { place.win_h - p.y } else { p.y }))).collect();
             winsys::set_outline(self.island.hwnd, &px);
         }
         if visible != self.island.shown {
@@ -239,7 +279,8 @@ impl WulfifyApp {
         if !visible { return None; }
         let song_anim = self.island.song_at.map_or(false, |a| a.elapsed().as_secs_f32() < crate::songfade::SONG_FADE)
             || bridging_track || bridging_pause;
-        let animating = (t_open > 0.0 && t_open < 1.0) || (t_play > 0.0 && t_play < 1.0) || song_anim;
+        let moving = |t: f32| t > 0.0 && t < 1.0;
+        let animating = moving(t_open) || moving(t_play) || moving(t_bar) || moving(t_in) || song_anim;
         if animating { return Some(Duration::from_millis(16)); }
         if t_open >= 1.0 { return Some(Duration::from_millis(50)); }
         if t_play >= 1.0 { return Some(Duration::from_millis(83)); }
@@ -256,7 +297,7 @@ impl WulfifyApp {
         self.island.user_hidden = !self.island.user_hidden;
         let key = crate::hotkey::CHOICES.get(self.island_hotkey).copied().unwrap_or("Off");
         if self.island.user_hidden {
-            self.toast(if self.island_hotkey == 0 { "Island hidden. Show it again from the tray menu or Settings > App.".to_string() } else { format!("Island hidden. Press {key} to show it again.") });
+            self.toast(if self.island_hotkey == 0 { "Island hidden. Show it again from the tray menu or Settings > Island.".to_string() } else { format!("Island hidden. Press {key} to show it again.") });
         } else {
             self.toast("Island shown");
         }
@@ -281,14 +322,15 @@ impl WulfifyApp {
 
     // Cover, title, artist and equaliser, placed between their slim (e = 0) and open (e = 1) spots.
     // Text sizes move in half-point steps, so only a handful of sizes are ever drawn.
-    fn island_shared(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, t: &crate::library::Track, slim: egui::Rect, panel: egui::Rect, e: f32, ep: f32) {
+    fn island_shared(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, t: &crate::library::Track, slim: egui::Rect, panel: egui::Rect, e: f32, ep: f32, d: f32) {
         let p = ui.painter().clone();
         let mix = |a: egui::Pos2, b: egui::Pos2| egui::pos2(lerp(a.x, b.x, e), lerp(a.y, b.y, e));
         let size = |a: f32, b: f32| (lerp(a, b, e) * 2.0).round() / 2.0;
-        // Slim spots.
-        let s_cover = egui::Rect::from_min_size(egui::pos2(slim.left() + 6.0, slim.center().y - 10.0), egui::vec2(20.0, 20.0));
-        let s_eq = egui::pos2(slim.right() - 12.0, slim.center().y);
-        let s_text = s_cover.right() + 8.0;
+        // Slim spots; inside the taskbar (d = 1) there is more height, so everything is a little bigger.
+        let cs = lerp(20.0, slim.height() - 10.0, d);
+        let s_cover = egui::Rect::from_min_size(egui::pos2(slim.left() + lerp(6.0, 5.0, d), slim.center().y - cs / 2.0), egui::vec2(cs, cs));
+        let s_eq = egui::pos2(slim.right() - lerp(12.0, 17.0, d), slim.center().y);
+        let s_text = s_cover.right() + lerp(8.0, 9.0, d);
         let s_w = (s_eq.x - 18.0 - s_text).max(10.0);
         // Open spots (the same as the open layout in island_expanded).
         let o_cover = egui::Rect::from_min_size(panel.min + egui::vec2(16.0, 12.0), egui::vec2(64.0, 64.0));
@@ -312,7 +354,7 @@ impl WulfifyApp {
         let prev = self.island.prev_song.clone();
 
         let cover = egui::Rect::from_min_max(mix(s_cover.min, o_cover.min), mix(s_cover.max, o_cover.max));
-        let rnd = lerp(10.0, 12.0, e);
+        let rnd = lerp(cs / 2.0, 12.0, e);
         // The old cover stays fully visible underneath while the new one fades in over it, so the cover
         // never dips to half see-through in the middle.
         if let Some((pc, _, _)) = &prev { self.island_cover(ctx, ui, cover, rnd, pc.as_deref(), 1.0); }
@@ -321,22 +363,23 @@ impl WulfifyApp {
         if ep > 0.01 {
             let mut pe = p.clone();
             pe.multiply_opacity(ep);
-            paint_eq(&pe, eq_at, lerp(11.0, 12.0, e), ctx.input(|i| i.time), e < 0.5);
+            paint_eq(&pe, eq_at, lerp(lerp(11.0, 14.0, d), 12.0, e), ctx.input(|i| i.time), e < 0.5);
         }
         let max_w = lerp(s_w, o_w, e);
-        let title_at = mix(egui::pos2(s_text, slim.center().y - 5.5), egui::pos2(o_text, o_cover.top() + 14.0));
-        let artist_at = mix(egui::pos2(s_text, slim.center().y + 6.5), egui::pos2(o_text, o_cover.top() + 35.0));
+        let title_at = mix(egui::pos2(s_text, slim.center().y - lerp(5.5, 7.5, d)), egui::pos2(o_text, o_cover.top() + 14.0));
+        let artist_at = mix(egui::pos2(s_text, slim.center().y + lerp(6.5, 8.5, d)), egui::pos2(o_text, o_cover.top() + 35.0));
         // Old text slides up a little and fades out; the new text rises into place.
+        let (st, sa) = (lerp(11.5, 13.0, d), lerp(9.0, 11.0, d));
         let lift = lerp(5.0, 7.0, e);
         if let Some((_, pt, pa)) = &prev {
             let up = egui::vec2(0.0, -lift * k);
             let a = 1.0 - k;
-            paint_elided(&p, title_at + up, pt, crate::bold(size(11.5, 16.0)), crate::theme::text().gamma_multiply(a), max_w);
-            paint_elided(&p, artist_at + up, pa, egui::FontId::proportional(size(9.0, 13.0)), crate::theme::muted().gamma_multiply(a), max_w);
+            paint_elided(&p, title_at + up, pt, crate::bold(size(st, 16.0)), crate::theme::text().gamma_multiply(a), max_w);
+            paint_elided(&p, artist_at + up, pa, egui::FontId::proportional(size(sa, 13.0)), crate::theme::muted().gamma_multiply(a), max_w);
         }
         let down = egui::vec2(0.0, lift * (1.0 - k));
-        paint_elided(&p, title_at + down, &t.title, crate::bold(size(11.5, 16.0)), crate::theme::text().gamma_multiply(k), max_w);
-        paint_elided(&p, artist_at + down, &t.artist, egui::FontId::proportional(size(9.0, 13.0)), crate::theme::muted().gamma_multiply(k), max_w);
+        paint_elided(&p, title_at + down, &t.title, crate::bold(size(st, 16.0)), crate::theme::text().gamma_multiply(k), max_w);
+        paint_elided(&p, artist_at + down, &t.artist, egui::FontId::proportional(size(sa, 13.0)), crate::theme::muted().gamma_multiply(k), max_w);
     }
 
     fn island_expanded(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui, t: &crate::library::Track, panel: egui::Rect, acts: &mut Vec<Act>, seek_drag: &mut Option<f32>) {
@@ -426,53 +469,86 @@ impl WulfifyApp {
     }
 }
 
-// Body size for the open (e) and playing (ep) amounts, both 0..1 after easing.
-fn body_dims(e: f32, ep: f32) -> (f32, f32, f32) {
-    let base = (lerp(HIDDEN.0, SLIM.0, ep), lerp(HIDDEN.1, SLIM.1, ep), lerp(HIDDEN.2, SLIM.2, ep));
-    (lerp(base.0, OPEN.0, e), lerp(base.1, OPEN.1, e), lerp(base.2, OPEN.2, e))
+// Where the island is. `lift`: how far its edge is from the screen's edge (it stands on the taskbar).
+// `d`: 0 = flat-edged shape .. 1 = rounded pill inside the taskbar. `dock_h`: that pill's height.
+// `win_h`: the real height of the island's window. Everything at the bottom is measured up from there; going
+// by the height that was asked for cut a few pixels off when Windows made the window a little different.
+struct Place { bottom: bool, x: f32, lift: f32, d: f32, dock_h: f32, win_h: f32 }
+
+// The island's body. Distances count from the edge of the screen it belongs to: `off` to its near side,
+// which has rounded corners (`near`) or ears (`ear`); the far side always has rounded corners (`far`).
+struct Shape { left: f32, w: f32, h: f32, off: f32, near: f32, far: f32, ear: f32 }
+
+impl Shape {
+    // As a rectangle in the island's window.
+    fn rect(&self, pl: &Place) -> egui::Rect {
+        let top = if pl.bottom { pl.win_h - self.off - self.h } else { self.off };
+        egui::Rect::from_min_size(egui::pos2(self.left, top), egui::vec2(self.w, self.h))
+    }
+}
+
+// The shape for the open (e) and playing (ep) amounts, both 0..1 after easing.
+fn shape(e: f32, ep: f32, pl: &Place) -> Shape {
+    let mix = |a: (f32, f32, f32), b: (f32, f32, f32), t: f32| (lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t));
+    let d = pl.d;
+    let slim = mix(SLIM, (DOCK_W, pl.dock_h, pl.dock_h / 2.0), d);
+    let hidden = mix(HIDDEN, (DOCK_W - 16.0, 0.0, 0.0), d);
+    let base = mix(hidden, slim, ep);
+    let (w, h, r) = mix(base, (OPEN.0, OPEN.1, lerp(OPEN.2, 24.0, d)), e);
+    // Inside the taskbar it stays centred in its height while it appears and goes.
+    let dock_off = DOCK_PAD + (1.0 - e) * (pl.dock_h - base.1) / 2.0;
+    let far = r.min(h / 2.0 + h / 2.0 * (1.0 - d)).min(w / 2.0).max(0.0);
+    // Left or right: moved so that it can reach the side of the screen however wide it is.
+    let left = EAR + pl.x * (WIN.x - 2.0 * EAR - w);
+    // First the ears go in, then the corners become round (and the other way round).
+    Shape { left, w, h, off: lerp(pl.lift, dock_off, d), near: far * (2.0 * d - 1.0).max(0.0), far, ear: (EAR * (1.0 - 2.0 * d).max(0.0)).min(h) }
 }
 
 fn arc(v: &mut Vec<egui::Pos2>, c: egui::Pos2, rad: f32, a0: f32, a1: f32) {
-    let n = 10;
+    let n = 20;
     for k in 0..=n {
         let a = (a0 + (a1 - a0) * k as f32 / n as f32).to_radians();
         v.push(egui::pos2(c.x + rad * a.cos(), c.y + rad * a.sin()));
     }
 }
 
-// Outline of the notch (window coordinates, points): body from `left`, `w` wide and `h` tall, with
-// ears at the top corners and a rounded bottom.
-fn notch_outline(left: f32, w: f32, h: f32, r: f32) -> Vec<egui::Pos2> {
-    let ea = EAR.min(h);
-    let r = r.min(h).min(w / 2.0).max(0.0);
+// Outline of the body, with y counting from the edge of the screen.
+fn outline(s: &Shape) -> Vec<egui::Pos2> {
+    let (l, r, t, b) = (s.left, s.left + s.w, s.off, s.off + s.h);
     let mut v = Vec::new();
-    arc(&mut v, egui::pos2(left - ea, ea), ea, -90.0, 0.0);
-    arc(&mut v, egui::pos2(left + r, h - r), r, 180.0, 90.0);
-    arc(&mut v, egui::pos2(left + w - r, h - r), r, 90.0, 0.0);
-    arc(&mut v, egui::pos2(left + w + ea, ea), ea, 180.0, 270.0);
+    if s.ear > 0.0 { arc(&mut v, egui::pos2(l - s.ear, t + s.ear), s.ear, -90.0, 0.0); }
+    else { arc(&mut v, egui::pos2(l + s.near, t + s.near), s.near, -90.0, -180.0); }
+    arc(&mut v, egui::pos2(l + s.far, b - s.far), s.far, 180.0, 90.0);
+    arc(&mut v, egui::pos2(r - s.far, b - s.far), s.far, 90.0, 0.0);
+    if s.ear > 0.0 { arc(&mut v, egui::pos2(r + s.ear, t + s.ear), s.ear, 180.0, 270.0); }
+    else { arc(&mut v, egui::pos2(r - s.near, t + s.near), s.near, 0.0, -90.0); }
     v
 }
 
-// Paints the notch body (hanging from the top) plus its ears.
-fn paint_notch(p: &egui::Painter, body: egui::Rect, r: f32) {
-    let ea = EAR.min(body.height());
-    let r = r.min(body.height()).min(body.width() / 2.0).max(0.0);
-    // Ears: filled between the top corner of the body and a quarter circle.
-    for (corner, centre, a0, a1) in [
-        (egui::pos2(body.left(), body.top()), egui::pos2(body.left() - ea, body.top() + ea), -90.0_f32, 0.0_f32),
-        (egui::pos2(body.right(), body.top()), egui::pos2(body.right() + ea, body.top() + ea), 180.0, 270.0),
-    ] {
-        let mut m = egui::Mesh::default();
-        m.colored_vertex(corner, FILL);
-        let n = 12u32;
-        for k in 0..=n {
-            let a = (a0 + (a1 - a0) * k as f32 / n as f32).to_radians();
-            m.colored_vertex(egui::pos2(centre.x + ea * a.cos(), centre.y + ea * a.sin()), FILL);
+// Paints the body plus its ears.
+fn paint_body(p: &egui::Painter, s: &Shape, pl: &Place) {
+    let body = s.rect(pl);
+    let (edge, dir) = if pl.bottom { (body.bottom(), -1.0) } else { (body.top(), 1.0) };
+    if s.ear > 0.0 {
+        let ea = s.ear;
+        // Ears: filled between the corner at the screen's edge and a quarter circle.
+        for (corner_x, centre_x, a0, a1) in [
+            (body.left(), body.left() - ea, -90.0_f32, 0.0_f32),
+            (body.right(), body.right() + ea, 180.0, 270.0),
+        ] {
+            let mut m = egui::Mesh::default();
+            m.colored_vertex(egui::pos2(corner_x, edge), FILL);
+            let n = 12u32;
+            for k in 0..=n {
+                let a = (a0 + (a1 - a0) * k as f32 / n as f32).to_radians();
+                m.colored_vertex(egui::pos2(centre_x + ea * a.cos(), edge + dir * (ea + ea * a.sin())), FILL);
+            }
+            for k in 1..=n { m.add_triangle(0, k, k + 1); }
+            p.add(egui::Shape::mesh(m));
         }
-        for k in 1..=n { m.add_triangle(0, k, k + 1); }
-        p.add(egui::Shape::mesh(m));
     }
-    let rounding = egui::Rounding { nw: 0.0, ne: 0.0, sw: r, se: r };
+    let (n, f) = (s.near, s.far);
+    let rounding = if pl.bottom { egui::Rounding { nw: f, ne: f, sw: n, se: n } } else { egui::Rounding { nw: n, ne: n, sw: f, se: f } };
     p.rect_filled(body, rounding, FILL);
 }
 

@@ -461,7 +461,10 @@ pub fn fetch_file(s: &Server, p: &Path) -> Result<PathBuf, String> {
             }
         }
     };
-    let part = dest.with_extension("part");
+    // A name of its own for every fetch: the same song can be asked for twice at once (getting the next song
+    // ready while it is also clicked), and two writers in one file left a broken copy that ended at once.
+    static PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = dest.with_extension(format!("{}.part", PART.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
     {
         let mut out = std::fs::File::create(&part).map_err(|e| format!("Cache failed: {e}"))?;
         let mut rd = resp.into_reader();
@@ -470,9 +473,19 @@ pub fn fetch_file(s: &Server, p: &Path) -> Result<PathBuf, String> {
             return Err(format!("Download failed: {e}"));
         }
     }
-    std::fs::rename(&part, &dest).map_err(|e| format!("Cache failed: {e}"))?;
+    if let Err(e) = std::fs::rename(&part, &dest) {
+        let _ = std::fs::remove_file(&part);
+        // The other fetch of the same song finished first (and may be playing it): use that one.
+        if std::fs::metadata(&dest).map_or(true, |m| m.len() == 0) { return Err(format!("Cache failed: {e}")); }
+    }
     prune_stream_cache(&root, 6);
     Ok(dest)
+}
+
+// Forgets the saved copy of a streamed song (it would not play), so it is fetched again.
+pub fn drop_stream_copy(p: &Path) {
+    let Some((sid, item)) = split(p) else { return };
+    if let Some(d) = dir() { let _ = std::fs::remove_file(d.join("stream").join(format!("{}_{}.cache", safe_name(&sid), safe_name(&item)))); }
 }
 
 fn prune_stream_cache(root: &Path, keep: usize) {
@@ -498,7 +511,9 @@ pub enum PlaylistMsg {
     Remote { server_id: String, playlists: Vec<RemotePlaylist> },
     Favorites { server_id: String, ids: Vec<String> },
     // Lyric offsets (and dc|phone), plus the shared playlist order ("pl|order": time, then one key per line).
-    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)> },
+    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)>, lyr: HashMap<String, i64> },
+    // Lyrics added by hand on another device.
+    Lyrics { key: String, at: i64, body: String },
     // Another device's plays for one year (for Your Wrapped).
     Plays { dev: String, year: i32, body: String },
     Created { server_id: String, name: String, id: String },
@@ -523,6 +538,9 @@ pub enum PlaylistOp {
     // This device's plays for one year, and its index line ("pd|<device>") in the shared preferences.
     PushPlays { dev: String, year: i32, body: String, index: String },
     PullPlays { dev: String, year: i32 },
+    // Lyrics added by hand (ownlyrics.rs).
+    PushLyrics { key: String, at: i64, body: String },
+    PullLyrics { key: String, at: i64 },
     Fav { item: String, on: bool },
     Create { name: String, items: Vec<String> },
     Add { key: PlKey, items: Vec<String> },
@@ -721,7 +739,9 @@ fn jf_offsets_doc(s: &mut Server) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>, Vec<(String, String)>), String> {
+type Shared = (HashMap<String, f64>, Option<String>, Vec<(String, String)>, HashMap<String, i64>);
+
+fn jf_offsets(s: &mut Server) -> Result<Shared, String> {
     let doc = jf_offsets_doc(s)?;
     let mut out = HashMap::new();
     let order = doc.get("CustomPrefs").and_then(|m| m.get("pl|order")).and_then(|v| v.as_str()).map(|v| v.to_string());
@@ -736,7 +756,8 @@ fn jf_offsets(s: &mut Server) -> Result<(HashMap<String, f64>, Option<String>, V
             if let Some(f) = v.as_str().and_then(|x| x.parse::<f64>().ok()) { out.insert(k.clone(), f); }
         }
     }
-    Ok((out, order, devs))
+    let lyr = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(crate::ownlyrics::index).unwrap_or_default();
+    Ok((out, order, devs, lyr))
 }
 
 fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
@@ -757,16 +778,16 @@ fn plays_doc_id(dev: &str, year: i32) -> String {
     format!("wulfify-plays-{dev}-{year}")
 }
 
-fn jf_put_plays(s: &mut Server, dev: &str, year: i32, body: &str) -> Result<(), String> {
-    let id = plays_doc_id(dev, year);
+// One text in a preferences record of its own.
+fn jf_put_text(s: &mut Server, id: &str, body: &str) -> Result<(), String> {
     let doc = serde_json::json!({ "Id": id, "Client": "wulfify", "CustomPrefs": { "p": body } });
     let path = format!("/DisplayPreferences/{id}");
     jf_send(s, &|s| jf_req(s, "POST", &path).query("userId", &s.user_id).query("client", "wulfify").send_json(doc.clone()))?;
     Ok(())
 }
 
-fn jf_get_plays(s: &mut Server, dev: &str, year: i32) -> Result<String, String> {
-    let path = format!("/DisplayPreferences/{}", plays_doc_id(dev, year));
+fn jf_get_text(s: &mut Server, id: &str) -> Result<String, String> {
+    let path = format!("/DisplayPreferences/{id}");
     let doc = jf_send(s, &|s| jf_req(s, "GET", &path).query("userId", &s.user_id).query("client", "wulfify").call())?
         .into_json::<Value>().map_err(|e| e.to_string())?;
     Ok(doc.get("CustomPrefs").and_then(|m| m.get("p")).and_then(|v| v.as_str()).unwrap_or("").to_string())
@@ -802,20 +823,28 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
             }
-            if let Ok((map, order, devs)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs }); }
+            if let Ok((map, order, devs, lyr)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr }); }
         }
         PlaylistOp::PullOffsets => {
-            if let Ok((map, order, devs)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs }); }
+            if let Ok((map, order, devs, lyr)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr }); }
         }
         PlaylistOp::PushOffset { key, val } => { jf_set_offset(s, &key, val)?; }
         PlaylistOp::PushPref { key, val } => { jf_set_pref(s, &key, &val)?; }
         PlaylistOp::PushPlays { dev, year, body, index } => {
-            jf_put_plays(s, &dev, year, &body)?;
+            jf_put_text(s, &plays_doc_id(&dev, year), &body)?;
             jf_set_pref(s, &format!("pd|{dev}"), &index)?;
         }
         PlaylistOp::PullPlays { dev, year } => {
-            let body = jf_get_plays(s, &dev, year)?;
+            let body = jf_get_text(s, &plays_doc_id(&dev, year))?;
             let _ = tx.send(PlaylistMsg::Plays { dev, year, body });
+        }
+        PlaylistOp::PushLyrics { key, at, body } => {
+            jf_put_text(s, &crate::ownlyrics::doc_id(&key), &body)?;
+            jf_set_pref(s, &format!("ly|{key}"), &at.to_string())?;
+        }
+        PlaylistOp::PullLyrics { key, at } => {
+            let body = jf_get_text(s, &crate::ownlyrics::doc_id(&key))?;
+            let _ = tx.send(PlaylistMsg::Lyrics { key, at, body });
         }
         PlaylistOp::RefreshFavs => {
             if let Ok(ids) = jf_favorites(s) {
@@ -926,8 +955,8 @@ pub fn spawn_playlist_worker(rx: Receiver<(Server, PlaylistOp)>, tx: Sender<Play
                 continue;
             }
             let kind = match &op {
-                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } => None,
-                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } => Some("offsets"),
+                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } | PlaylistOp::PullLyrics { .. } => None,
+                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } | PlaylistOp::PushLyrics { .. } => Some("offsets"),
                 PlaylistOp::Fav { .. } => Some("favs"),
                 _ => Some("playlists"),
             };

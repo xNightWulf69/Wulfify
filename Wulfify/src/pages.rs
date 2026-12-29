@@ -1,7 +1,7 @@
 // Home, Wrapped (listening stats) and Library health pages, plus the Discord status and the
 // SteelSeries output switch that live alongside them.
 
-use crate::{banner_tex, bold, bold_family, discord, glass_shape, health, images, paint_icon, server, sonar, stats, winsys, Browse, WulfifyApp};
+use crate::{banner_tex, bold, bold_family, cards, discord, glass_shape, health, images, paint_icon, server, sonar, stats, winsys, Browse, WulfifyApp};
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -72,6 +72,7 @@ impl WulfifyApp {
     // Opens a page from the sidebar or Home (closing any list that was open).
     pub(crate) fn open_page(&mut self, p: Page) {
         self.active_playlist = None;
+        self.show_lyrics = false;
         self.liked_view = false;
         self.dl_view = false;
         self.yt_view = false;
@@ -178,63 +179,49 @@ impl WulfifyApp {
         self.discord.update(&client, &key, p);
     }
 
-    // Settings > App: Discord status and the SteelSeries output switch.
-    pub(crate) fn integrations_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Discord").strong().family(bold_family()));
-        ui.checkbox(&mut self.discord_on, "Show what I'm listening to on Discord");
-        ui.checkbox(&mut self.discord_spotify, "Add a \"Find on Spotify\" button")
-            .on_hover_text("Other people can click it to search Spotify for the song. Discord doesn't show buttons on your own status.");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Application ID");
-            ui.add(egui::TextEdit::singleline(&mut self.discord_client).desired_width(200.0_f32.min(ui.available_width())).hint_text("e.g. 1234567890123456789"));
+    // Settings > Discord
+    pub(crate) fn discord_tab(&mut self, ui: &mut egui::Ui) {
+        cards::card(ui, |ui| {
+            cards::switch_row(ui, "Show what I'm listening to", "As your Discord status. Pausing clears it.", &mut self.discord_on);
+            cards::switch_row(ui, "Add a \"Find on Spotify\" button", "Other people can click it to look the song up. Discord doesn't show buttons on your own status.", &mut self.discord_spotify);
         });
-        ui.label(egui::RichText::new(
-            "Discord shows the name and icon of a Discord application. One-time setup: open discord.com/developers/applications, \
-             press New Application, name it Wulfify (that name is shown as \"Listening to Wulfify\"), optionally upload the Wulfify icon \
-             under App Icon, then copy the Application ID from General Information and paste it here. The Discord app must be running \
-             on this PC (and Settings > Activity Sharing > Share my activity must be on in Discord). Pausing clears the status. \
-             Covers come from Deezer unless an ImgBB key is set below.",
-        ).size(12.0).color(crate::theme::muted()));
-        ui.horizontal_wrapped(|ui| {
-            ui.label("ImgBB API key (optional)");
-            ui.add(egui::TextEdit::singleline(&mut self.discord_imgbb).desired_width(260.0_f32.min(ui.available_width())).password(true));
-        });
-        ui.label(egui::RichText::new(
-            "For your own album covers: Discord can only show pictures from the internet, so each album's cover is shrunk (about 50 KB) \
-             and uploaded once to ImgBB, and the link is reused from then on. Only cover pictures are uploaded. Free key: sign up at \
-             imgbb.com, then open api.imgbb.com and press Get API key. If an upload fails, Deezer's cover is used.",
-        ).size(12.0).color(crate::theme::muted()));
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("Output device").strong().family(bold_family()));
-        let installed = self.sonar_available();
-        ui.add_enabled_ui(installed, |ui| {
-            ui.checkbox(&mut self.sonar_enabled, "SteelSeries GG (Sonar) support");
-        });
-        if self.sonar_enabled && installed {
-            ui.horizontal(|ui| {
-                ui.label("Wulfify plays into the Sonar channel");
-                egui::ComboBox::from_id_salt("sonar_channel").selected_text(match self.sonar_channel.as_str() { "media" => "Media", "game" => "Game", "chat" => "Chat", _ => "Aux" }).show_ui(ui, |ui| {
-                    for (k, n) in [("aux", "Aux"), ("media", "Media"), ("game", "Game"), ("chat", "Chat")] {
-                        ui.selectable_value(&mut self.sonar_channel, k.to_string(), n);
-                    }
-                });
+        cards::heading(ui, "Setup");
+        cards::card(ui, |ui| {
+            cards::row(ui, "Application ID", "Discord shows the name and icon of this application.", 230.0, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.discord_client).desired_width(204.0).hint_text("1234567890123456789"));
             });
-            ui.label(egui::RichText::new(
-                "The speaker button next to the volume switches the real device (earphones, speakers) behind this Sonar channel, like GG's own window. \
-                 Pick the channel Wulfify is set to in GG.",
-            ).size(12.0).color(crate::theme::muted()));
-        } else {
-            ui.label(egui::RichText::new(
-                if installed {
-                    "Off: the speaker button next to the volume lists your Windows output devices and plays Wulfify through the one you pick \
-                     (other apps are not affected). Turn this on to switch Sonar's device instead."
-                } else {
-                    "SteelSeries GG isn't installed. The speaker button next to the volume lists your Windows output devices and plays Wulfify \
-                     through the one you pick (other apps are not affected)."
-                },
-            ).size(12.0).color(crate::theme::muted()));
-        }
-        ui.add_space(10.0);
+            cards::note(ui, "To get one: open discord.com/developers/applications, press New Application and name it Wulfify. Copy the Application ID from General Information. \
+                You can add the Wulfify icon under App Icon. The Discord app has to be running on this PC, with Share my activity turned on.");
+            cards::row(ui, "ImgBB key (optional)", "Shows your own album covers. Without it, covers come from Deezer.", 230.0, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.discord_imgbb).desired_width(204.0).password(true));
+            });
+            cards::note(ui, "Discord can only show pictures from the internet, so each cover is shrunk and uploaded to ImgBB once. Nothing else is uploaded. For a free key, sign up at imgbb.com, then open api.imgbb.com.");
+        });
+    }
+
+    // Settings > Playback: what the speaker button next to the volume switches.
+    pub(crate) fn output_settings(&mut self, ui: &mut egui::Ui) {
+        let installed = self.sonar_available();
+        cards::heading(ui, "Output device");
+        cards::card(ui, |ui| {
+            if !installed {
+                cards::note(ui, "The speaker button next to the volume picks which device Wulfify plays through. Other apps aren't affected.");
+                return;
+            }
+            cards::switch_row(ui, "SteelSeries GG (Sonar)", if self.sonar_enabled {
+                "The speaker button next to the volume switches the real device (earphones, speakers) behind a Sonar channel."
+            } else {
+                "Off: the speaker button picks which Windows device Wulfify plays through. Other apps aren't affected."
+            }, &mut self.sonar_enabled);
+            if self.sonar_enabled {
+                let keys = ["aux", "media", "game", "chat"];
+                let names = ["Aux", "Media", "Game", "Chat"];
+                let mut sel = keys.iter().position(|k| *k == self.sonar_channel).unwrap_or(0);
+                if cards::row(ui, "Sonar channel", "The one Wulfify is set to in GG.", cards::width_of_choices(&names), |ui| cards::choice(ui, "sonar", &mut sel, &names)) {
+                    self.sonar_channel = keys[sel].to_string();
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -318,7 +305,7 @@ impl WulfifyApp {
             }
             let foot = match state {
                 Some(Ok(s)) if s.streamer => "Streamer mode: this switches your personal (monitoring) mix.".to_string(),
-                _ => format!("Switches the device behind Sonar's {ch_name} channel (Settings > App)."),
+                _ => format!("Switches the device behind Sonar's {ch_name} channel (Settings > Playback)."),
             };
             let fr = egui::Rect::from_min_size(egui::pos2(r.left() + 18.0, r.bottom() - 34.0), egui::vec2(w - 36.0, 28.0));
             ui.painter().with_clip_rect(fr).text(fr.left_center(), egui::Align2::LEFT_CENTER, foot, egui::FontId::proportional(11.0), crate::theme::muted());

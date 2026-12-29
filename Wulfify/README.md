@@ -393,6 +393,25 @@ the gear menu at the top right of the lyrics page.
   target\, can be deleted at any time. (target\release\build\...\out only holds the exe icon and file
   details made while building; nothing runs from it.)
 
+### 0.7.0
+
+- Seek bar: songs are opened with their file size (Decoder::try_from), so jumping back works in every format.
+  In .m4a files it used to end the song, which skipped to the next one. A drag moves the song once, on release.
+- Playback: a song that will not start is fetched and tried again at the same place; at most two songs in a row
+  are skipped. A lost output device is opened again. Late messages from this PC no longer reach the device the
+  music was moved to, and when that device goes away its song stays here, paused, with its queue.
+- Settings: new window that can be moved and resized (settings_ui.rs, cards.rs) with Playback, Library, Island, YouTube, Discord, App, Style.
+- Island: left / right position, top or bottom edge. At the bottom it stands on the taskbar or sits
+  inside it as a rounded pill (a topmost window over the taskbar), and turns into the flat-edged shape on the
+  screen's edge when a fullscreen or borderless app covers the taskbar.
+- YouTube > Spotify playlist (spotlink.rs, spotify.rs): finds the songs of a public playlist you don't have.
+  Songs are compared leniently (spotlink.rs: brackets, feat., remastered, punctuation and starred-out words
+  don't matter; remixes and live versions do). YouTube Music is asked directly for artist, album and length,
+  with yt-dlp as the fallback. Approved matches download to <app data>\waiting and only join the library once their details are saved.
+  A link gives the first 100 songs; a CSV export has no limit.
+- Your own lyrics (ownlyrics.rs, lyrics_edit.rs): load a .lrc / .txt file or paste, shared through Jellyfin.
+- Lyrics close when something in the sidebar is clicked. Removing a list of downloads stops its running download.
+
 ### 0.6.9
 
 - Your Wrapped counts the phone too. Each device puts its plays on Jellyfin, one DisplayPreferences record

@@ -29,6 +29,11 @@ pub struct Settings {
     pub island_hotkey: usize,
     // Keep the island over fullscreen and borderless games / apps instead of hiding it
     pub island_over_fullscreen: bool,
+    // Where the island sits: 0 = left .. 1 = right; top or bottom edge; at the bottom, inside the taskbar
+    // instead of standing on it
+    pub island_x: f32,
+    pub island_bottom: bool,
+    pub island_over_taskbar: bool,
     // Flowing blue / purple background with glass panels instead of the background picture
     pub flow_bg: bool,
     // Colours from Settings > Style
@@ -54,6 +59,8 @@ pub struct Settings {
     pub show_queue: bool,
     // When the playlist order was last changed (ms), on any device; the newest order wins.
     pub pl_order_at: i64,
+    // Size and place of the Settings window (width, height, left, top)
+    pub settings_win: [f32; 4],
 }
 
 impl Default for Settings {
@@ -64,6 +71,7 @@ impl Default for Settings {
             no_split: "Tyler, The Creator".to_string(),
             close_to_tray: false, island: true, music_root: "D:\\Music".to_string(), island_hotkey: 1,
             island_over_fullscreen: false,
+            island_x: 0.5, island_bottom: false, island_over_taskbar: false,
             flow_bg: false,
             theme: crate::theme::Theme::DEFAULT,
             bg_image: String::new(),
@@ -77,6 +85,7 @@ impl Default for Settings {
             output_device: String::new(),
             show_queue: false,
             pl_order_at: 0,
+            settings_win: [0.0; 4],
         } }
 }
 

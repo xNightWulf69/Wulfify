@@ -1,5 +1,5 @@
 // Global hotkey that shows or hides the island, so whatever is underneath it (browser tabs, title
-// bars) can be clicked. The key combination is chosen in Settings > App.
+// bars) can be clicked. The key combination is chosen in Settings > Island.
 
 use eframe::egui;
 

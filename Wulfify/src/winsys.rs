@@ -28,17 +28,42 @@ mod imp {
         }
     }
 
-    // Keeps the island centred at the top edge of the primary monitor, above other windows.
-    pub fn place_top_center(hwnd: isize) {
+    // Height (pixels) of the primary monitor's taskbar, when it is along the bottom and can be seen right now. Hidden means: set to hide itself, or covered by a fullscreen or borderless app.
+    // `left_side`: which end of the taskbar to look at (the end the island is not on).
+    pub fn taskbar_height(left_side: bool) -> Option<i32> {
+        unsafe {
+            let class = wide("Shell_TrayWnd");
+            let tray = FindWindowW(class.as_ptr(), std::ptr::null());
+            if tray.is_null() || IsWindowVisible(tray) == 0 { return None; }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(tray, &mut r) == 0 { return None; }
+            let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            // Along another edge, or slid away (only a pixel or two left on screen).
+            if r.right - r.left < sw / 2 || r.top < sh / 2 || sh - r.top < 8 { return None; }
+            let p = POINT { x: if left_side { r.left + 12 } else { r.right - 12 }, y: (r.top + sh.min(r.bottom)) / 2 };
+            let hit = GetAncestor(WindowFromPoint(p), GA_ROOT);
+            if !hit.is_null() && hit != tray {
+                // Something else is there. Small things (menus, notifications) don't count, only a window
+                // that fills the whole screen.
+                let mut w: RECT = std::mem::zeroed();
+                if GetWindowRect(hit, &mut w) != 0 && w.left <= 0 && w.top <= 0 && w.right >= sw && w.bottom >= sh { return None; }
+            }
+            Some(sh - r.top)
+        }
+    }
+
+    // Keeps the island at its place on the primary monitor, above other windows. `x`: 0 = left .. 1 = right.
+    // The window touches the top or bottom edge of the screen; the island is drawn at its place inside it.
+    pub fn place_island(hwnd: isize, x: f32, bottom: bool) {
         if hwnd == 0 { return; }
         unsafe {
             let mut r: RECT = std::mem::zeroed();
             if GetWindowRect(h(hwnd), &mut r) == 0 { return; }
-            let w = r.right - r.left;
-            let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let x = (screen_w - w) / 2;
-            if r.left != x || r.top != 0 {
-                SetWindowPos(h(hwnd), HWND_TOPMOST, x, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let room = (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)).max(0);
+            let nx = (room as f32 * x.clamp(0.0, 1.0)).round() as i32;
+            let ny = if bottom { GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top) } else { 0 };
+            if r.left != nx || r.top != ny {
+                SetWindowPos(h(hwnd), HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
@@ -394,7 +419,8 @@ mod imp {
 mod imp {
     pub fn find_window(_title: &str) -> isize { 0 }
     pub fn style_island(_hwnd: isize) {}
-    pub fn place_top_center(_hwnd: isize) {}
+    pub fn taskbar_height(_left_side: bool) -> Option<i32> { None }
+    pub fn place_island(_hwnd: isize, _x: f32, _bottom: bool) {}
     pub fn set_shown(_hwnd: isize, _show: bool) -> bool { false }
     pub fn set_outline(_hwnd: isize, _pts: &[(i32, i32)]) {}
     pub fn keep_on_top(_hwnd: isize) {}

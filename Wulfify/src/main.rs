@@ -2,6 +2,8 @@
 #![allow(non_snake_case)]
 mod library;
 mod lyrics;
+mod ownlyrics;
+mod lyrics_edit;
 mod settings;
 mod player;
 mod server;
@@ -24,6 +26,9 @@ mod discord;
 mod sonar;
 mod songfade;
 mod pages;
+mod cards;
+mod spotlink;
+mod settings_ui;
 
 use eframe::egui;
 use library::{Library, Track};
@@ -317,6 +322,7 @@ struct WulfifyApp {
     sidebar_width: f32,
     lyrics_offsets: HashMap<String, f64>,
     lyrics_key: String,
+    lyrics_edit: Option<lyrics_edit::LyricsEdit>,
     bad_covers: HashSet<String>,
     rename_focus: bool,
     prev_volume: f32,
@@ -396,6 +402,8 @@ struct WulfifyApp {
     mix_done: bool,
     show_settings: bool,
     settings_tab: usize,
+    // Size and place of the Settings window (width, height, left, top); 0 wide = never moved or resized.
+    settings_win: [f32; 4],
     show_lyrics_settings: bool,
     browse: Browse,
     browse_cache: Option<BrowseCache>,
@@ -423,11 +431,23 @@ struct WulfifyApp {
     qmove: Option<(u8, usize, usize)>,
     pending_seek: Option<f64>,
     pending_pause: bool,
+    // When the song playing now really started, how often it has been tried again, how many songs in a row
+    // would not play, and the last jump (time, place): see playback_trouble and poll_audio.
+    ready_at: Option<Instant>,
+    song_tries: u32,
+    dud_run: u32,
+    seek_at: Option<(Instant, f64)>,
+    // The device being controlled as it was last seen (its queue is needed when it goes away).
+    remote_last: Option<remote::SessionInfo>,
     last_vol_sent: Instant,
     toast: Option<(String, Instant)>,
     // Island, tray, Windows media controls, YouTube
     island_on: bool,
     island_over_fs: bool,
+    // Island place: 0 = left .. 1 = right, top or bottom edge, and inside the taskbar instead of on top of it.
+    island_x: f32,
+    island_bottom: bool,
+    island_over_taskbar: bool,
     flow_bg: bool,
     // Own background picture and playlist banners (Settings > Style, right click a banner)
     bg_image: String,
@@ -590,7 +610,7 @@ impl WulfifyApp {
             show_lyrics: false, lyrics_state: lyrics::State::Idle, lyrics_for: None, lyrics_tx, lyrics_rx, lyrics_offset: 0.0, lyrics_font: settings.lyrics_font, last_lyric_idx: None, lyric_scroll: 0.0, lyric_manual_until: Instant::now(), lyric_from: 0.0, lyric_to: 0.0, lyric_glide_at: Instant::now(),
             queue: Vec::new(), shuffle_q: Vec::new(), context: Vec::new(), history: Vec::new(), played: HashSet::new(),
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(88172645463325252) | 1,
-            saved: settings.clone(), sidebar_width: settings.sidebar_width, lyrics_offsets: saved_offsets, lyrics_key: String::new(),
+            saved: settings.clone(), sidebar_width: settings.sidebar_width, lyrics_offsets: saved_offsets, lyrics_key: String::new(), lyrics_edit: None,
             bad_covers: HashSet::new(), rename_focus: false, prev_volume: 0.75, sidebar_epoch: 0, liked_view: false, dl_view: false, dl_bytes: 0, dl_bytes_n: usize::MAX,
             servers: server::load_servers(), sync_tx, sync_rx, syncing: HashSet::new(), sync_msgs: HashMap::new(),
             remote_gen: Arc::new(AtomicU64::new(0)), event_tx, show_servers: false, form: server::Form::default(),
@@ -605,13 +625,13 @@ impl WulfifyApp {
             normalize: settings.normalize, target_lufs: settings.target_lufs, no_split: settings.no_split.clone(),
             analysis: analysis::load_cache(), analysis_tx, analysis_rx, analysis_dirty: false, analysis_saved: Instant::now(),
             preload: None, preload_tx, preload_rx, pending_mix: None, mix_done: false,
-            show_settings: false, settings_tab: 0, show_lyrics_settings: false,
+            show_settings: false, settings_tab: 0, settings_win: settings.settings_win, show_lyrics_settings: false,
             browse: Browse::None, browse_cache: None, artist_images: server::load_artist_images(), artist_tx, artist_rx,
             artist_fetching: false, artist_init_done: false,
             lyrics_gear: egui::Rect::NOTHING, lyrics_settings_rect: egui::Rect::NOTHING,
             reported: None, report_pos: 0.0, last_report: Instant::now(), force_report: false, dl_count: (usize::MAX, 0, 0), peer_queues: HashMap::new(), device_seen: HashMap::new(), resume_pending: settings::Resume::load(), resume_saved: Instant::now(), search_all: true, qdrag: None, qsec_top: [0.0; 3], qmove: None,
-            pending_seek: None, pending_pause: false, last_vol_sent: Instant::now(), toast: None,
-            island_on: settings.island, island_over_fs: settings.island_over_fullscreen, flow_bg: settings.flow_bg, bg_image: settings.bg_image.clone(), banners: settings.banners.clone(),
+            pending_seek: None, pending_pause: false, ready_at: None, song_tries: 0, dud_run: 0, seek_at: None, remote_last: None, last_vol_sent: Instant::now(), toast: None,
+            island_on: settings.island, island_over_fs: settings.island_over_fullscreen, island_x: settings.island_x, island_bottom: settings.island_bottom, island_over_taskbar: settings.island_over_taskbar, flow_bg: settings.flow_bg, bg_image: settings.bg_image.clone(), banners: settings.banners.clone(),
             page: pages::Page::Home, page_key: String::new(), listen: None, stats_last: Instant::now(), plays_cache: None, plays_dirty_log: true,
             wrapped: pages::WrappedState::default(), health: pages::HealthState::default(),
             discord_on: settings.discord, discord_client: settings.discord_client.clone(), discord_imgbb: settings.discord_imgbb.clone(), discord_spotify: settings.discord_spotify, discord: discord::Discord::new(), phone_discord: false, dc_shared: (String::new(), String::new()),
@@ -644,6 +664,10 @@ impl WulfifyApp {
             self.plays_dirty = true;
             self.played.insert(p);
         }
+        // A jump or pause that was still waiting for the last song must not land on this one.
+        self.pending_seek = None;
+        self.pending_pause = false;
+        self.song_tries = 0;
         self.start_index(index);
     }
 
@@ -658,6 +682,8 @@ impl WulfifyApp {
         // Until the new song reports Ready, any position or "finished" message still belongs to the old
         // one. Acting on those made the player skip through several songs in a row.
         self.await_ready = true;
+        self.ready_at = None;
+        self.seek_at = None;
         self.mix_done = false;
         self.preload = None;
         self.prefetch_lyrics(index);
@@ -847,55 +873,11 @@ impl WulfifyApp {
         self.status = "Server removed".into();
     }
 
-    fn servers_window(&mut self, ctx: &egui::Context) {
-        if !self.show_servers { return; }
-        let mut open = true;
-        let (mut do_sync, mut do_remove, mut do_add): (Option<String>, Option<String>, bool) = (None, None, false);
-        egui::Window::new("Music servers").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            for s in &self.servers {
-                ui.horizontal(|ui| {
-                    let kind = if s.kind == server::Kind::Jellyfin { "Jellyfin" } else { "Navidrome/Subsonic" };
-                    ui.label(egui::RichText::new(format!("{} ({})", s.name, kind)).strong().family(bold_family()));
-                    if ui.button("Remove").clicked() { do_remove = Some(s.id.clone()); }
-                    let busy = self.syncing.contains(&s.id);
-                    if ui.add_enabled(!busy, egui::Button::new(if busy { "Syncing..." } else { "Sync" })).clicked() { do_sync = Some(s.id.clone()); }
-                });
-                ui.label(egui::RichText::new(&s.url).size(11.0).color(crate::theme::muted()));
-                if let Some((msg, is_err)) = self.sync_msgs.get(&s.id) {
-                    let color = if *is_err { egui::Color32::from_rgb(255, 120, 120) } else { crate::theme::muted() };
-                    ui.scope(|ui| {
-                        ui.set_max_width(420.0);
-                        ui.label(egui::RichText::new(msg).size(12.0).color(color));
-                    });
-                }
-                ui.add_space(4.0);
-            }
-            ui.separator();
-            ui.label("Add a server");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.form.jellyfin, false, "Navidrome / Subsonic");
-                ui.radio_value(&mut self.form.jellyfin, true, "Jellyfin");
-            });
-            egui::Grid::new("server_form").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Name"); ui.text_edit_singleline(&mut self.form.name); ui.end_row();
-                ui.label("URL"); ui.add(egui::TextEdit::singleline(&mut self.form.url).hint_text("http://192.168.1.10:4533")); ui.end_row();
-                ui.label("Username"); ui.text_edit_singleline(&mut self.form.user); ui.end_row();
-                ui.label("Password"); ui.add(egui::TextEdit::singleline(&mut self.form.pass).password(true)); ui.end_row();
-            });
-            if ui.button("Add and sync").clicked() { do_add = true; }
-        });
-        if !open { self.show_servers = false; }
-        if do_add {
-            if let Some(s) = self.form.build() {
-                self.servers.push(s.clone());
-                server::save_servers(&self.servers);
-                self.form = server::Form::default();
-                self.start_sync(s);
-            } else { self.toast("Enter a URL and a username first"); }
-        }
-        if let Some(id) = do_sync { if let Some(s) = self.servers.iter().find(|s| s.id == id).cloned() { self.start_sync(s); } }
-        if let Some(id) = do_remove { self.remove_server(&id); }
+    // The Server button of a list: servers are part of Settings > Library.
+    fn servers_window(&mut self) {
+        if !std::mem::take(&mut self.show_servers) { return; }
+        self.settings_tab = 1;
+        self.show_settings = true;
     }
 
     fn play_random(&mut self) {
@@ -993,8 +975,7 @@ impl WulfifyApp {
     fn previous_track(&mut self) {
         if self.remote_target.is_some() { self.remote_ctl(remote::Action::Prev); return; }
         if self.position > 3.0 || self.history.is_empty() {
-            let _ = self.tx.send(AudioCommand::Seek(Duration::ZERO));
-            self.position = 0.0;
+            self.seek_to(0.0);
             return;
         }
         let cur = self.current.and_then(|i| self.library.tracks.get(i)).map(|t| t.path.clone());
@@ -1003,6 +984,9 @@ impl WulfifyApp {
                 // The song being left goes back to the top of the queue, so Next returns to it (and the
                 // queue panel shows it as next up). It stays there like any queued song.
                 if let Some(c) = cur { if self.queue.first() != Some(&c) { self.queue.insert(0, c); } }
+                self.pending_seek = None;
+                self.pending_pause = false;
+                self.song_tries = 0;
                 self.start_index(i);
                 return;
             }
@@ -1563,6 +1547,7 @@ impl WulfifyApp {
             close_to_tray: self.close_to_tray, island: self.island_on, music_root: self.music_root.clone(),
             island_hotkey: self.island_hotkey,
             island_over_fullscreen: self.island_over_fs,
+            island_x: self.island_x, island_bottom: self.island_bottom, island_over_taskbar: self.island_over_taskbar,
             flow_bg: self.flow_bg,
             theme: theme::get(),
             bg_image: self.bg_image.clone(),
@@ -1576,6 +1561,7 @@ impl WulfifyApp {
             output_device: self.output_device.clone(),
             show_queue: self.show_queue,
             pl_order_at: self.pl_order_at,
+            settings_win: self.settings_win,
         };
         if cur != self.saved && !ctx.input(|i| i.pointer.any_down()) { cur.save(); self.saved = cur; }
     }
@@ -1630,24 +1616,71 @@ impl WulfifyApp {
 
     fn poll_audio(&mut self) {
         while let Ok(e) = self.events.try_recv() {
+            // Music was just moved to another device: late messages from the song that was playing here must
+            // not act on that device (a "finished" made it jump to another song, a "ready" made it seek).
+            if self.remote_target.is_some() || self.current.is_none() { continue; }
             match e {
                 AudioEvent::Finished if self.await_ready => {}
                 AudioEvent::Position(_) if self.await_ready => {}
+                // Over within moments of starting: it never really played.
+                AudioEvent::Finished if self.duration > 10.0 && self.position + 5.0 < self.duration
+                    && self.ready_at.map_or(true, |a| a.elapsed() < Duration::from_secs(3)) => {
+                    self.playback_trouble("This song could not be played".into(), true);
+                }
                 AudioEvent::Finished => {
                     if self.repeat { if let Some(i) = self.current { self.play_nav(i); } }
                     else if let Some(i) = self.next_target(self.repeat_all) { self.play_nav(i); }
                     else { self.playing = false; self.position = self.duration; }
                 }
-                AudioEvent::Error(s) => { self.await_ready = false; self.playing = false; self.status = s; }
+                // The output picked in the speaker menu can't be used: the song is fine.
+                AudioEvent::Error(s) if s.starts_with("Could not use that output") => self.toast(s),
+                AudioEvent::Error(s) => { self.await_ready = false; self.playback_trouble(s, false); }
                 AudioEvent::Ready(d) => {
                     self.await_ready = false;
+                    self.ready_at = Some(Instant::now());
                     if d > 0.0 { self.duration = d; }
                     if let Some(p) = self.pending_seek.take() { self.seek_to(p); }
                     if std::mem::take(&mut self.pending_pause) { let _ = self.tx.send(AudioCommand::Pause); self.playing = false; }
                 }
-                AudioEvent::Position(p) => self.position = p,
+                // The bar is being dragged, or this report is from just before a jump: not where we are.
+                AudioEvent::Position(_) if self.seek_dragging => {}
+                AudioEvent::Position(p) if self.seek_at.map_or(false, |(at, to)| at.elapsed() < Duration::from_millis(500) && (p - to).abs() > 2.0) => {}
+                AudioEvent::Position(p) => {
+                    self.position = p;
+                    if self.dud_run > 0 && self.ready_at.map_or(false, |a| a.elapsed() > Duration::from_secs(8)) { self.dud_run = 0; }
+                }
             }
         }
+    }
+
+    // A song would not play. It is fetched and tried once more at the same place. If it still won't, a
+    // broken song is skipped, but never more than twice in a row: after that playback stops and says so,
+    // instead of running through the whole list.
+    fn playback_trouble(&mut self, why: String, may_skip: bool) {
+        let Some(i) = self.current else { self.playing = false; self.status = why; return };
+        let wanted = self.playing || self.pending_pause;
+        if self.song_tries == 0 && wanted {
+            self.song_tries = 1;
+            // The saved copy may be the problem, so it is fetched again.
+            if let Some(t) = self.library.tracks.get(i) { server::drop_stream_copy(&t.path); }
+            if self.pending_seek.is_none() && self.position > 2.0 { self.pending_seek = Some(self.position); }
+            self.pending_mix = None;
+            self.start_index(i);
+            return;
+        }
+        // The place in the song is kept, so Play can try it again from there.
+        if let Some(p) = self.pending_seek.take() { self.position = p; }
+        self.pending_pause = false;
+        self.ready_at = None;
+        self.dud_run += 1;
+        if may_skip && wanted && self.dud_run <= 2 {
+            if let Some(n) = self.next_target(self.repeat_all) { self.play_nav(n); return; }
+        }
+        self.dud_run = 0;
+        self.playing = false;
+        self.force_report = true;
+        self.status = why.clone();
+        self.toast(why);
     }
 
     fn remove_selected(&mut self) {
@@ -1731,8 +1764,26 @@ impl WulfifyApp {
             return;
         }
         self.force_report = true;
-        if self.playing { let _ = self.tx.send(AudioCommand::Pause); self.playing = false; }
+        if self.playing {
+            // Paused while the song is still being fetched: it must not start by itself when it arrives.
+            if self.await_ready { self.pending_pause = true; let _ = self.tx.send(AudioCommand::StartPaused(true)); }
+            let _ = self.tx.send(AudioCommand::Pause);
+            self.playing = false;
+        }
         else if self.current.is_some() {
+            if !self.await_ready && self.ready_at.is_none() {
+                // It could not be loaded before (the server was away, for example): try again, same place.
+                if let Some(i) = self.current {
+                    let at = self.position;
+                    self.pending_pause = false;
+                    self.song_tries = 0;
+                    self.pending_seek = if at > 2.0 { Some(at) } else { None };
+                    self.start_index(i);
+                }
+                return;
+            }
+            // The list had finished: this song again from the start.
+            if !self.await_ready && self.duration > 1.0 && self.position >= self.duration - 0.6 { self.seek_to(0.0); }
             // Pressed while a restored server song is still downloading: it must start playing when it arrives.
             self.pending_pause = false;
             let _ = self.tx.send(AudioCommand::StartPaused(false));
@@ -1774,16 +1825,12 @@ impl WulfifyApp {
         if self.duration > 1.0 { p = p.min(self.duration - 0.5).max(0.0); }
         self.position = p;
         self.force_report = true;
-        // Some decoders refuse to jump back to the very start of a song that has only just begun, so
-        // going to the start simply plays the song again from the top.
-        if p < 0.75 {
-            if let Some(i) = self.current {
-                if !self.playing { self.pending_pause = true; }
-                self.pending_mix = None;
-                self.start_index(i);
-                return;
-            }
-        }
+        // Still being opened: go there as soon as it is ready.
+        if self.await_ready { self.pending_seek = Some(p); return; }
+        self.seek_at = Some((Instant::now(), p));
+        // Jumping into the last moments plays them out, instead of blending into the next song at once.
+        self.mix_done = self.duration > 1.0 && p > self.duration - self.crossfade_secs as f64 - 3.0;
+        self.pending_mix = None;
         let _ = self.tx.send(AudioCommand::Seek(Duration::from_secs_f64(p)));
     }
 
@@ -2115,8 +2162,9 @@ impl WulfifyApp {
                                 }
                             }
                         }
-                        if list.iter().any(|d| d.device_id == t) {
+                        if let Some(d) = list.iter().find(|d| d.device_id == t) {
                             self.remote_missing = 0;
+                            self.remote_last = Some(d.clone());
                         } else {
                             self.remote_missing += 1;
                         }
@@ -2140,15 +2188,7 @@ impl WulfifyApp {
                         }
                     }
                     self.devices = list;
-                    if self.remote_target.is_some() && self.remote_missing >= 3 {
-                        self.remote_target = None;
-                        self.remote_cache = None;
-                        self.current = None;
-                        self.playing = false;
-                        self.position = 0.0;
-                        self.duration = 0.0;
-                        self.toast("That device disconnected");
-                    }
+                    if self.remote_target.is_some() && self.remote_missing >= 3 { self.take_over_paused(); }
                     if !self.follow_block.map_or(false, |b| Instant::now() < b) { self.auto_follow(); }
                 }
                 remote::RemoteEvent::Play { ids, start_index, start_secs, mode } => self.on_remote_play(ids, start_index, start_secs, &mode),
@@ -2191,6 +2231,49 @@ impl WulfifyApp {
                 }
             }
         }
+    }
+
+    // The device being controlled went away (a phone that was paused for a while gets put to sleep). Its
+    // song stays here, loaded and paused at the same place with the same queue, so Play carries on with it
+    // instead of starting whatever this PC played last.
+    fn take_over_paused(&mut self) {
+        let idx = self.current;
+        let (pos, dur) = (self.position, self.duration);
+        let queue_ids = self.remote_last.take().filter(|d| Some(&d.device_id) == self.remote_target.as_ref()).map(|d| (d.queue, d.shuffle, d.repeat_one, d.repeat_all));
+        self.remote_target = None;
+        self.remote_cache = None;
+        self.remote_seek_pending = None;
+        self.handoff_until = None;
+        self.current = None;
+        self.playing = false;
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.toast("That device disconnected");
+        let Some(i) = idx else { return };
+        let Some(path) = self.library.tracks.get(i).map(|t| t.path.clone()) else { return };
+        if let Some((ids, shuffle, one, all)) = queue_ids {
+            let map = self.remote_lookup();
+            let list: Vec<PathBuf> = ids.iter().filter_map(|id| map.get(&remote::norm(id)).cloned()).collect();
+            // The queue already is in the order it would have played, so it is not shuffled again.
+            if list.contains(&path) {
+                self.shuffle = shuffle;
+                self.repeat = one;
+                self.repeat_all = all;
+                self.context = list;
+                self.context_key.clear();
+                self.played.clear();
+                self.shuffle_q.clear();
+                if shuffle {
+                    let at = self.context.iter().position(|p| *p == path).unwrap_or(0);
+                    self.shuffle_q = self.context.iter().skip(at + 1).cloned().collect();
+                }
+                self.played.insert(path);
+            }
+        }
+        self.song_tries = 0;
+        self.pending_pause = true;
+        self.pending_seek = if pos > 2.0 && (dur < 1.0 || pos < dur - 3.0) { Some(pos) } else { None };
+        self.start_index(i);
     }
 
     // Another device asked this one to play something.
@@ -2745,6 +2828,15 @@ impl WulfifyApp {
     }
 
     fn remove_downloads(&mut self, paths: &[PathBuf]) {
+        // Removing a whole list (or everything) while it is still downloading: stop, or the rest of the
+        // download would bring the songs straight back.
+        if paths.len() > 1 && !self.downloading.is_empty() {
+            server::cancel_downloads();
+            self.downloading.clear();
+            self.dl_ok = 0;
+            self.dl_err = 0;
+            self.dl_last_err.clear();
+        }
         let mut n = 0;
         for p in paths {
             if let Some(k) = server::download_key(p) {
@@ -2837,7 +2929,7 @@ impl WulfifyApp {
 
     fn push_pl(&mut self, op: server::PlaylistOp) {
         // While local changes are on their way to the server, a refreshed list must not overwrite them.
-        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. }) {
+        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. } | server::PlaylistOp::PushLyrics { .. } | server::PlaylistOp::PullLyrics { .. }) {
             self.pl_hold_until = Instant::now() + Duration::from_secs(8);
         }
         if let Some(s) = self.servers.iter().find(|s| s.kind == server::Kind::Jellyfin).cloned() {
@@ -2947,8 +3039,11 @@ impl WulfifyApp {
                         self.library.save();
                     }
                 }
-                server::PlaylistMsg::Offsets { mut map, order, devs } => {
+                server::PlaylistMsg::Offsets { mut map, order, devs, lyr } => {
                     self.sync_plays(&devs);
+                    let (push, pull) = ownlyrics::compare(&lyr);
+                    for o in push { self.push_pl(server::PlaylistOp::PushLyrics { key: o.key, at: o.at, body: o.text }); }
+                    for (key, at) in pull { self.push_pl(server::PlaylistOp::PullLyrics { key, at }); }
                     // The phone (or another PC) changed the playlist order more recently than this PC.
                     if let Some(o) = order {
                         let mut lines = o.lines();
@@ -3040,6 +3135,11 @@ impl WulfifyApp {
                     // Another device's plays for a year: kept here, then counted in Your Wrapped.
                     stats::save_shared(&dev, year, &body);
                     self.plays_dirty_log = true;
+                }
+                server::PlaylistMsg::Lyrics { key, at, body } => {
+                    let _ = ownlyrics::save(&key, at, &body);
+                    // Showing that song's lyrics right now: load them again.
+                    if self.lyrics_key == format!("lo|{key}") { self.lyrics_for = None; }
                 }
                 server::PlaylistMsg::Created { server_id, name, id } => {
                     if let Some(p) = self.library.playlists.iter_mut().find(|p| p.remote_id.is_empty() && p.remote_name.eq_ignore_ascii_case(&name)) {
@@ -3200,7 +3300,7 @@ impl WulfifyApp {
     // silence skipping is on) and, with crossfade on, early enough to blend into the next song.
     fn mix_tick(&mut self) {
         if !(self.crossfade_on || self.skip_silence) { return; }
-        if self.remote_target.is_some() || !self.playing || self.repeat || self.mix_done { return; }
+        if self.remote_target.is_some() || !self.playing || self.repeat || self.mix_done || self.seek_dragging { return; }
         let Some(cur) = self.current else { return };
         let Some(key) = self.library.tracks.get(cur).map(|t| t.path.to_string_lossy().to_string()) else { return };
         if self.await_ready { return; }
@@ -3238,184 +3338,6 @@ impl WulfifyApp {
         self.play_nav(next);
     }
 
-    // Settings > Style: background, panel see-through amount and every colour, with a reset.
-    fn style_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let before = theme::get();
-        let mut t = before;
-        ui.checkbox(&mut self.flow_bg, "Flowing glass background");
-        ui.label(egui::RichText::new("Swaps the background picture for flowing light in the two colours below, with the panels as see-through glass over it. Light on the computer: it only moves while Wulfify is on screen.").size(12.0).color(theme::muted()));
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("Background picture").strong().family(bold_family()));
-        ui.label(egui::RichText::new(format!("Used when the flowing background is off. {}", images::BG_MIN)).size(12.0).color(theme::muted()));
-        ui.horizontal(|ui| {
-            if ui.button("Choose picture...").clicked() {
-                match images::pick_and_import("background") {
-                    Some(Ok(p)) => { self.bg_image = p; }
-                    Some(Err(e)) => self.toast(e),
-                    None => {}
-                }
-            }
-            if !self.bg_image.is_empty() {
-                if ui.button("Use default picture").clicked() { images::forget("background"); self.bg_image.clear(); }
-                // Only the size is needed here, so read it from the file's header (loading the picture
-                // again just for this kept a second full-size copy in graphics memory).
-                let dim_id = egui::Id::new(("bg_dims", self.bg_image.clone()));
-                let dims = match ctx.data(|d| d.get_temp::<Option<(u32, u32)>>(dim_id)) {
-                    Some(d) => d,
-                    None => { let d = image::image_dimensions(&self.bg_image).ok(); ctx.data_mut(|m| m.insert_temp(dim_id, d)); d }
-                };
-                if let Some((w, h)) = dims {
-                    ui.label(egui::RichText::new(format!("{w} x {h}")).size(12.0).color(theme::dimmed()));
-                }
-            }
-        });
-        ui.add_space(10.0);
-        let mut see_through = 100.0 - t.container_alpha as f32 / 255.0 * 100.0;
-        ui.add(egui::Slider::new(&mut see_through, 0.0..=100.0).step_by(1.0).suffix(" %").text("Panel transparency"));
-        t.container_alpha = ((100.0 - see_through) / 100.0 * 255.0).round().clamp(0.0, 255.0) as u8;
-        ui.label(egui::RichText::new("How much of the background shows through the panels: 0 % is solid, 100 % is clear.").size(12.0).color(theme::muted()));
-        ui.add_space(6.0);
-        let mut frost = t.frost as f32;
-        ui.add(egui::Slider::new(&mut frost, 0.0..=100.0).step_by(1.0).suffix(" %").text("Frost"));
-        t.frost = frost.round().clamp(0.0, 100.0) as u8;
-        ui.label(egui::RichText::new("How blurred the picture background looks through the panels: 0 % is clear glass (the picture stays sharp), 100 % is heavily frosted. Only used with a picture background, not the flowing one.").size(12.0).color(theme::muted()));
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new("Colours").strong().family(bold_family()));
-        let row = |ui: &mut egui::Ui, label: &str, hint: &str, c: &mut [u8; 3]| {
-            ui.horizontal(|ui| {
-                let mut col = egui::Color32::from_rgb(c[0], c[1], c[2]);
-                if egui::color_picker::color_edit_button_srgba(ui, &mut col, egui::color_picker::Alpha::Opaque).changed() {
-                    *c = [col.r(), col.g(), col.b()];
-                }
-                ui.label(label);
-                ui.label(egui::RichText::new(hint).size(11.5).color(theme::muted()));
-            });
-        };
-        // Colours with a see-through amount (the picker shows an extra slider for it).
-        let row_a = |ui: &mut egui::Ui, label: &str, hint: &str, c: &mut [u8; 4]| {
-            ui.horizontal(|ui| {
-                let mut col = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                if egui::color_picker::color_edit_button_srgba(ui, &mut col, egui::color_picker::Alpha::OnlyBlend).changed() {
-                    *c = egui::Rgba::from(col).to_srgba_unmultiplied();
-                }
-                ui.label(label);
-                ui.label(egui::RichText::new(hint).size(11.5).color(theme::muted()));
-            });
-        };
-        egui::Grid::new("style_colours").num_columns(1).spacing([8.0, 6.0]).show(ui, |ui| {
-            row(ui, "Text", "titles, labels and icons", &mut t.text); ui.end_row();
-            row(ui, "Muted", "artists, hints and secondary text", &mut t.muted); ui.end_row();
-            row(ui, "Dimmed", "idle icons and the faintest text", &mut t.dimmed); ui.end_row();
-            row(ui, "Accent", "playing song, active buttons, selection", &mut t.accent); ui.end_row();
-            row(ui, "Highlight", "end of the seek and volume bars", &mut t.highlight); ui.end_row();
-            row(ui, "Controls", "rails, borders, buttons and hover (the greys)", &mut t.controls); ui.end_row();
-            row(ui, "Panels", "colour of the panel tint", &mut t.container); ui.end_row();
-            row(ui, "Borders", "thin outline of panels, menus and dialogs", &mut t.border); ui.end_row();
-            row(ui, "Player buttons", "play / pause, previous, next; shuffle and repeat while off", &mut t.buttons); ui.end_row();
-            row_a(ui, "Hovered row", "song under the mouse (also sidebar and queue)", &mut t.row_hover); ui.end_row();
-            row_a(ui, "Selected row", "selected songs; the playing song uses a lighter version", &mut t.row_selected); ui.end_row();
-            row(ui, "Flow colour 1", "flowing background", &mut t.flow1); ui.end_row();
-            row(ui, "Flow colour 2", "flowing background", &mut t.flow2); ui.end_row();
-        });
-        ui.add_space(8.0);
-        if ui.button("Reset style to defaults").clicked() { t = theme::Theme::DEFAULT; }
-        if t != before {
-            theme::set(t);
-            apply_theme(ctx);
-            ctx.request_repaint();
-        }
-    }
-
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_settings { return; }
-        let mut open = true;
-        let before = (self.normalize, self.target_lufs);
-        let split_before = self.no_split.clone();
-        let mut refresh_artists = false;
-        // Fits any window size: never taller or wider than the window, and the tab's contents scroll
-        // when they don't fit (the tabs stay at the top).
-        let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 32.0).max(200.0);
-        let max_h = (screen.height() - 48.0).max(160.0);
-        let win_w = 460.0_f32.min(max_w);
-        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false)
-            .constrain(true)
-            .default_width(win_w)
-            .max_width(max_w)
-            .max_height(max_h)
-            .show(ctx, |ui| {
-            ui.set_width(win_w - 16.0);
-            egui::ScrollArea::horizontal().id_salt("settings_tabs").auto_shrink([false, true]).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, name) in ["Mixing", "Sound", "Library", "App", "Style"].iter().enumerate() {
-                        if ui.selectable_label(self.settings_tab == i, *name).clicked() { self.settings_tab = i; }
-                    }
-                });
-            });
-            ui.separator();
-            ui.add_space(4.0);
-            // Room left under the window's title bar and the tabs.
-            let body_h = (max_h - 80.0).max(80.0);
-            egui::ScrollArea::vertical().id_salt(("settings_body", self.settings_tab)).max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 8.0);
-            match self.settings_tab {
-                0 => {
-                    ui.checkbox(&mut self.skip_silence, "Skip silence at the end of songs");
-                    ui.label(egui::RichText::new("The next song starts as soon as the audible part of a song is over. Each song is analysed the first time it plays.").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.crossfade_on, "Crossfade between songs");
-                    ui.add_enabled(self.crossfade_on, egui::Slider::new(&mut self.crossfade_secs, 1.0..=12.0).step_by(0.5).suffix(" s").text("Crossfade length"));
-                    ui.label(egui::RichText::new("The end of a song fades out while the next one fades in. Long songs and short songs are both handled; very short songs get a shorter fade.").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Beat-matched DJ-style mixing is not included: it needs tempo detection and time-stretching, which this audio setup does not provide.").size(11.0).color(crate::theme::muted()));
-                }
-                1 => {
-                    ui.checkbox(&mut self.normalize, "Play all songs at the same volume");
-                    ui.add_enabled(self.normalize, egui::Slider::new(&mut self.target_lufs, -23.0..=-9.0).step_by(1.0).suffix(" LUFS").text("Target loudness"));
-                    ui.label(egui::RichText::new("Each song is measured once (EBU R128 loudness) and played louder or quieter to match the target. Louder targets leave less headroom, so very quiet songs may not reach it. A higher number means louder overall.").size(12.0).color(crate::theme::muted()));
-                }
-                2 => {
-                    ui.label("Artist names that contain a comma (one per line). These are not split into separate artists:");
-                    ui.add(egui::TextEdit::multiline(&mut self.no_split).desired_rows(4).desired_width(f32::INFINITY));
-                    ui.label(egui::RichText::new("Artists in the tags are separated by commas, for example \"Eminem, Dr Dre, 50 Cent\".").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(10.0);
-                    if ui.button("Fetch artist images again").clicked() { refresh_artists = true; }
-                }
-                4 => { self.style_tab(ctx, ui); }
-                _ => {
-                    ui.checkbox(&mut self.close_to_tray, "Close to tray instead of quitting");
-                    ui.label(egui::RichText::new("The close button hides Wulfify in the tray and the music keeps playing. Click the tray icon to bring it back; right-click it to quit.").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(10.0);
-                    ui.checkbox(&mut self.island_on, "Show the island at the top of the screen");
-                    ui.label(egui::RichText::new("A small now-playing pill on the primary monitor. Hover it for controls. It hides while paused and while a fullscreen app is in front.").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.island_over_fs, "Keep the island over fullscreen games and apps");
-                    ui.label(egui::RichText::new("Stays on top of borderless and fullscreen windows without taking focus from them, so the game keeps running as the active app. Games in exclusive fullscreen draw over everything, so it cannot show there; use borderless (or windowed fullscreen) in the game's settings. The hotkey and right-click still hide it.").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Hide / show hotkey");
-                        let before = self.island_hotkey;
-                        egui::ComboBox::from_id_salt("island_hotkey").selected_text(hotkey::CHOICES.get(self.island_hotkey).copied().unwrap_or("Off")).show_ui(ui, |ui| {
-                            for (i, name) in hotkey::CHOICES.iter().enumerate() { ui.selectable_value(&mut self.island_hotkey, i, *name); }
-                        });
-                        if before != self.island_hotkey { self.hotkey_failed = !self.hotkeys.apply(self.island_hotkey); }
-                        if self.island.user_hidden && ui.button("Show island").clicked() { self.toggle_island_hidden(); }
-                    });
-                    if self.hotkey_failed { ui.label(egui::RichText::new("That combination is already used by another program. Pick a different one.").size(12.0).color(egui::Color32::from_rgb(255, 120, 120))); }
-                    ui.label(egui::RichText::new("Right-clicking the island also hides it, so you can click whatever is underneath (browser tabs and so on).").size(12.0).color(crate::theme::muted()));
-                    ui.add_space(14.0);
-                    self.integrations_settings(ui);
-                    self.youtube_settings(ui);
-                }
-            }
-            });
-        });
-        if !open { self.show_settings = false; }
-        if before != (self.normalize, self.target_lufs) { self.apply_gain_now(); }
-        if split_before != self.no_split { self.browse_cache = None; }
-        if refresh_artists { self.refresh_artist_images(true); }
-    }
-
     // Lyrics fill the page like any other page: in the same rounded container, between the sidebar and the queue.
     fn lyrics_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
@@ -3423,7 +3345,7 @@ impl WulfifyApp {
         let state = self.lyrics_state.clone();
         let (pos, offset, font) = (self.shown_pos, self.lyrics_offset, self.lyrics_font);
         let mut seek: Option<f64> = None;
-        let (mut retry, mut close, mut toggle_settings) = (false, false, false);
+        let (mut retry, mut close, mut toggle_settings, mut add_own) = (false, false, false, false);
         let mut last_idx = self.last_lyric_idx;
         let mut gear_rect = self.lyrics_gear;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(36.0, 22.0))), |ui| {
@@ -3442,14 +3364,17 @@ impl WulfifyApp {
                 lyrics::State::Loading => { ui.label(egui::RichText::new("Searching for lyrics...").color(crate::theme::muted())); }
                 lyrics::State::NotFound => {
                     ui.label(egui::RichText::new("No lyrics found for this track.").color(crate::theme::muted()));
-                    if ui.button("Retry").clicked() { retry = true; }
+                    ui.horizontal(|ui| {
+                        if ui.button("Retry").clicked() { retry = true; }
+                        if ui.button("Add your own").clicked() { add_own = true; }
+                    });
                 }
                 lyrics::State::Error(e) => {
                     ui.label(egui::RichText::new(format!("Lyrics lookup failed: {e}")).color(crate::theme::muted()));
                     if ui.button("Retry").clicked() { retry = true; }
                 }
                 lyrics::State::Plain(text) => {
-                    ui.label(egui::RichText::new("Synced lyrics not available, showing plain lyrics.").size(11.0).color(crate::theme::muted()));
+                    ui.label(egui::RichText::new(if self.has_own_lyrics() { "Your own lyrics" } else { "Synced lyrics not available, showing plain lyrics." }).size(11.0).color(crate::theme::muted()));
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                             ui.add_space(16.0);
@@ -3579,6 +3504,7 @@ impl WulfifyApp {
         self.lyrics_gear = gear_rect;
         if toggle_settings { self.show_lyrics_settings = !self.show_lyrics_settings; }
         if close { self.show_lyrics = false; }
+        if add_own { self.open_lyrics_edit(None); }
         if retry {
             if let Some(t) = self.now_track() { lyrics::forget(&t.title, &t.artist); }
             self.lyrics_for = None;
@@ -3586,13 +3512,15 @@ impl WulfifyApp {
 
         // Sync and text size live behind the gear.
         if self.show_lyrics_settings {
-            let (w, h) = (300.0_f32, 170.0_f32);
+            let (w, h) = (320.0_f32, 262.0_f32);
             let pos_p = egui::pos2((gear_rect.right() - w).max(rect.left() + 8.0), gear_rect.bottom() + 8.0);
             let prect = egui::Rect::from_min_size(pos_p, egui::vec2(w, h));
             self.lyrics_settings_rect = prect;
             let mut off = self.lyrics_offset;
             let mut fsize = self.lyrics_font;
             let mut off_done = false;
+            let own = self.has_own_lyrics();
+            let (mut paste, mut load) = (false, false);
             egui::Area::new("lyrics_settings".into()).order(egui::Order::Foreground).fixed_pos(pos_p).movable(false).show(ctx, |ui| {
                 let (r, bg_resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click_and_drag());
                 no_hand(ctx, bg_resp.id);
@@ -3606,10 +3534,19 @@ impl WulfifyApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Text size").size(12.0).color(crate::theme::muted()));
                     ui.add(egui::Slider::new(&mut fsize, 12.0..=64.0).step_by(1.0));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(if own { "Your own lyrics are showing" } else { "Use your own lyrics" }).size(12.0).color(crate::theme::muted()));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(cards::small_button("Load file...")).on_hover_text("A .lrc file (synced) or .txt file").clicked() { load = true; }
+                        if ui.add(cards::small_button(if own { "Edit" } else { "Paste" })).clicked() { paste = true; }
+                    });
                 });
             });
             self.lyrics_offset = off;
             self.lyrics_font = fsize;
+            if paste { self.open_lyrics_edit(None); }
+            if load { if let Some(t) = self.pick_lyrics_file() { self.open_lyrics_edit(Some(t)); } }
             if off_done && !self.lyrics_key.is_empty() {
                 self.lyrics_offsets.insert(self.lyrics_key.clone(), self.lyrics_offset);
                 settings::save_offsets(&self.lyrics_offsets);
@@ -4117,9 +4054,10 @@ impl eframe::App for WulfifyApp {
         self.poll_artists();
         self.poll_retag();
         self.mix_tick();
-        self.servers_window(ctx);
+        self.servers_window();
         self.settings_window(ctx);
         self.edit_window(ctx);
+        self.lyrics_edit_window(ctx);
         self.resync_tick();
         self.lib_sync_tick();
         self.stats_tick(really_closing);
@@ -4292,6 +4230,7 @@ impl eframe::App for WulfifyApp {
                     compact,
                 ).clicked() {
                     self.active_playlist = None;
+                    self.show_lyrics = false;
                     self.liked_view = false; self.dl_view = false; self.yt_view = false;
                     self.browse = Browse::None;
                     self.page = pages::Page::List;
@@ -4308,6 +4247,7 @@ impl eframe::App for WulfifyApp {
                     compact,
                 ).clicked() {
                     self.active_playlist = None;
+                    self.show_lyrics = false;
                     self.liked_view = true; self.dl_view = false; self.yt_view = false;
                     self.browse = Browse::None;
                     self.page = pages::Page::List;
@@ -4466,6 +4406,7 @@ impl eframe::App for WulfifyApp {
                             };
                             if resp.clicked() {
                                 self.active_playlist = Some(i);
+                                self.show_lyrics = false;
                             }
                             let n_pl = self.library.playlists.len();
                             resp.context_menu(|ui| {
@@ -4500,6 +4441,7 @@ impl eframe::App for WulfifyApp {
                 }
                 if let Some(i) = rename_pl {
                     self.active_playlist = Some(i);
+                    self.show_lyrics = false;
                     self.rename_playlist = true;
                     self.rename_focus = true;
                 }
@@ -4615,11 +4557,12 @@ impl eframe::App for WulfifyApp {
                                 let next = (((pointer.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0) as f64) * self.duration;
                                 self.position = next;
                                 if self.remote_target.is_some() { self.remote_seek_pending = Some(next); }
-                                else { self.force_report = true; let _ = self.tx.send(AudioCommand::Seek(Duration::from_secs_f64(next))); }
                             }
                         }
-                        if self.remote_target.is_some() && (seek_response.clicked() || seek_response.drag_stopped()) {
-                            if let Some(p) = self.remote_seek_pending.take() { self.seek_to(p); }
+                        // The song moves once, when the mouse is let go (not on every pixel of a drag).
+                        if seek_response.clicked() || seek_response.drag_stopped() {
+                            let p = self.remote_seek_pending.take().unwrap_or(self.position);
+                            self.seek_to(p);
                         }
                         self.seek_dragging = seek_response.dragged();
 

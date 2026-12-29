@@ -3,15 +3,19 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use std::{
     f32::consts::FRAC_PI_2,
     fs::File,
-    io::{BufReader, Read, Seek},
-    path::PathBuf,
-    sync::mpsc::{Receiver, Sender},
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::{mpsc::{self, Receiver, Sender}, Arc},
     thread,
     time::{Duration, Instant},
 };
 
-trait ReadSeek: Read + Seek + Send + Sync {}
-impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
+// Opens a song so that it can be moved through in both directions. The decoder has to be told how long the
+// file is for that (Decoder::try_from does it). Without it, going back in an .m4a file silently left the
+// decoder at the end of the song, so clicking the seek bar skipped to the next one; other formats refused.
+fn open_song(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
+    File::open(path).map_err(|e| e.to_string()).and_then(|f| Decoder::try_from(f).map_err(|e| e.to_string()))
+}
 
 pub enum AudioCommand {
     Play(PathBuf),
@@ -69,7 +73,7 @@ pub enum AudioEvent {
 }
 
 struct Voice {
-    player: Player,
+    player: Arc<Player>,
     gain: f32,
     target: f32,
 }
@@ -82,6 +86,26 @@ fn ramp(v: &mut Voice, dt: f32) {
     } else {
         v.gain += d * (1.0 - (-dt / 0.3).exp());
     }
+}
+
+// Moves a player to `pos`. The audio device answers this, so with a device that has gone away (unplugged,
+// asleep) the answer never comes: the wait has a limit instead of freezing playback for good.
+fn seek_player(p: &Arc<Player>, pos: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let p = p.clone();
+    thread::spawn(move || { let _ = tx.send(p.try_seek(pos).is_ok()); });
+    rx.recv_timeout(Duration::from_millis(1200)).unwrap_or(false)
+}
+
+// Starts a song at `pos` on this output.
+fn start_at(stream: &MixerDeviceSink, path: &Path, pos: Duration, volume: f32, paused: bool) -> Option<Arc<Player>> {
+    let mut source = open_song(path).ok()?;
+    if pos > Duration::ZERO { let _ = source.try_seek(pos); }
+    let p = Arc::new(Player::connect_new(stream.mixer()));
+    p.set_volume(volume);
+    if paused { p.pause(); }
+    p.append(source);
+    Some(p)
 }
 
 pub fn start_audio_thread(
@@ -113,6 +137,15 @@ pub fn start_audio_thread(
         let mut last_tick = Instant::now();
         // The file playing now, so it can be reopened on another output device.
         let mut current_path: Option<PathBuf> = None;
+        let mut device_name = String::new();
+        // Length of the song, where it was started from (the player counts from 0 after a restart in the
+        // middle), and the place a song that stopped too early was already restarted at.
+        let mut length = 0.0_f64;
+        let mut base = Duration::ZERO;
+        let mut restarted_at: Option<Duration> = None;
+        // Last time the position moved, to notice an output device that stopped answering.
+        let mut moved_at = Instant::now();
+        let mut was_at = Duration::ZERO;
 
         loop {
             let busy = fade_active
@@ -131,21 +164,16 @@ pub fn start_audio_thread(
                         }
                         fade_active = false;
 
-                        if let AudioCommand::Play(ref p) = c { current_path = Some(p.clone()); }
-                        let src: Result<Box<dyn ReadSeek>, String> = match c {
-                            AudioCommand::Play(path) => File::open(&path)
-                                .map(|f| Box::new(BufReader::new(f)) as Box<dyn ReadSeek>)
-                                .map_err(|e| e.to_string()),
-                            _ => Err("bad command".to_string()),
-                        };
-                        match src.and_then(|r| Decoder::new(r).map_err(|e| e.to_string())) {
+                        let AudioCommand::Play(path) = c else { continue };
+                        current_path = Some(path.clone());
+                        match open_song(&path) {
                             Ok(source) => {
                                 let duration = source
                                     .total_duration()
                                     .unwrap_or(Duration::ZERO)
                                     .as_secs_f64();
 
-                                let new_player = Player::connect_new(stream.mixer());
+                                let new_player = Arc::new(Player::connect_new(stream.mixer()));
                                 new_player.set_volume(volume * pending_gain);
                                 if start_paused { new_player.pause(); }
                                 new_player.append(source);
@@ -155,6 +183,10 @@ pub fn start_audio_thread(
                                 paused = std::mem::take(&mut start_paused);
                                 finished_sent = false;
                                 last_position = Duration::ZERO;
+                                length = duration;
+                                base = Duration::ZERO;
+                                restarted_at = None;
+                                moved_at = Instant::now();
 
                                 let _ = events.send(AudioEvent::Ready(duration));
                             }
@@ -167,15 +199,15 @@ pub fn start_audio_thread(
                     }
 
                     AudioCommand::Crossfade { path, fade, gain } => {
-                        current_path = Some(path.clone());
-                        match File::open(&path).map_err(|e| e.to_string()).and_then(|f| Decoder::new(BufReader::new(f)).map_err(|e| e.to_string())) {
+                        match open_song(&path) {
                             Ok(source) => {
+                                current_path = Some(path.clone());
                                 let duration = source
                                     .total_duration()
                                     .unwrap_or(Duration::ZERO)
                                     .as_secs_f64();
 
-                                let new_player = Player::connect_new(stream.mixer());
+                                let new_player = Arc::new(Player::connect_new(stream.mixer()));
                                 new_player.set_volume(0.0);
                                 new_player.append(source);
 
@@ -193,6 +225,10 @@ pub fn start_audio_thread(
                                 paused = false;
                                 finished_sent = false;
                                 last_position = Duration::ZERO;
+                                length = duration;
+                                base = Duration::ZERO;
+                                restarted_at = None;
+                                moved_at = Instant::now();
 
                                 let _ = events.send(AudioEvent::Ready(duration));
                             }
@@ -230,6 +266,7 @@ pub fn start_audio_thread(
 
                     AudioCommand::Resume => {
                         paused = false;
+                        moved_at = Instant::now();
                         if let Some(v) = &main {
                             v.player.play();
                         }
@@ -256,22 +293,20 @@ pub fn start_audio_thread(
                     }
 
                     AudioCommand::SetDevice(name) => {
+                        device_name = name.clone();
                         match open_sink(&name) {
                             Ok(new_stream) => {
                                 // Carry the song over: reopen it on the new device at the same place.
-                                let resume = main.as_ref().map(|v| (v.player.get_pos(), v.gain, v.target));
+                                let resume = main.as_ref().map(|v| (base + v.player.get_pos(), v.gain, v.target));
                                 if let Some(v) = fading.take() { v.player.stop(); }
                                 fade_active = false;
                                 if let Some(v) = main.take() { v.player.stop(); }
                                 stream = new_stream;
                                 if let (Some((pos, gain, target)), Some(path)) = (resume, current_path.clone()) {
-                                    if let Ok(source) = File::open(&path).map_err(|e| e.to_string()).and_then(|f| Decoder::new(BufReader::new(f)).map_err(|e| e.to_string())) {
-                                        let p = Player::connect_new(stream.mixer());
-                                        p.set_volume(volume * gain);
-                                        if paused { p.pause(); }
-                                        p.append(source);
-                                        let _ = p.try_seek(pos);
+                                    if let Some(p) = start_at(&stream, &path, pos, volume * gain, paused) {
+                                        base = pos;
                                         last_position = pos;
+                                        moved_at = Instant::now();
                                         main = Some(Voice { player: p, gain, target });
                                     }
                                 }
@@ -283,10 +318,23 @@ pub fn start_audio_thread(
                     }
 
                     AudioCommand::Seek(position) => {
-                        if let Some(v) = &main {
-                            if v.player.try_seek(position).is_ok() {
-                                last_position = position;
+                        // Not past the very end, so a click there still plays the last moment.
+                        let position = if length > 1.0 { position.min(Duration::from_secs_f64(length - 0.3)) } else { position };
+                        restarted_at = None;
+                        if let Some(v) = main.as_mut() {
+                            // A song that was restarted part-way, has just ended, or refuses to move is opened
+                            // again at the new place.
+                            let direct = base == Duration::ZERO && !v.player.empty() && seek_player(&v.player, position);
+                            if !direct {
+                                if let Some(p) = current_path.as_ref().and_then(|c| start_at(&stream, c, position, volume * v.gain, paused)) {
+                                    v.player.stop();
+                                    v.player = p;
+                                    base = position;
+                                }
                             }
+                            last_position = position;
+                            finished_sent = false;
+                            moved_at = Instant::now();
                         }
                         // Seeking ends a crossfade that is still running.
                         if fade_active {
@@ -336,9 +384,9 @@ pub fn start_audio_thread(
                 }
             }
 
-            if let Some(v) = &main {
-                let p = &v.player;
-                let pos = p.get_pos();
+            let mut reopen_device = false;
+            if let Some(v) = main.as_mut() {
+                let pos = base + v.player.get_pos();
 
                 if pos.abs_diff(last_position) > Duration::from_millis(150) {
                     last_position = pos;
@@ -348,9 +396,45 @@ pub fn start_audio_thread(
                     ));
                 }
 
-                if p.empty() && !finished_sent {
-                    finished_sent = true;
-                    let _ = events.send(AudioEvent::Finished);
+                if v.player.empty() && !finished_sent {
+                    // A song that stops well before its end (a bad spot in the file, or a jump that went
+                    // wrong) is opened again at that place once, instead of being taken as finished.
+                    let early = length > 10.0 && last_position.as_secs_f64() < length - 5.0;
+                    let tried = restarted_at.map_or(false, |r| last_position < r + Duration::from_secs(3));
+                    let mut again = false;
+                    if early && !tried {
+                        restarted_at = Some(last_position);
+                        if let Some(p) = current_path.as_ref().and_then(|c| start_at(&stream, c, last_position, volume * v.gain, paused)) {
+                            v.player = p;
+                            base = last_position;
+                            moved_at = now;
+                            again = true;
+                        }
+                    }
+                    if !again {
+                        finished_sent = true;
+                        let _ = events.send(AudioEvent::Finished);
+                    }
+                }
+
+                // Playing, but nothing has moved for a few seconds: the output device went away (sleep, a
+                // Bluetooth or USB device switching off, SteelSeries restarting). Open it again.
+                if pos != was_at || paused || v.player.empty() { was_at = pos; moved_at = now; }
+                else if now.duration_since(moved_at) > Duration::from_secs(3) { reopen_device = true; }
+            }
+            if reopen_device {
+                moved_at = now;
+                if let (Ok(new_stream), Some(path)) = (open_sink(&device_name), current_path.clone()) {
+                    if let Some(v) = fading.take() { v.player.stop(); }
+                    fade_active = false;
+                    if let Some(old) = main.take() {
+                        old.player.stop();
+                        stream = new_stream;
+                        if let Some(p) = start_at(&stream, &path, last_position, volume * old.gain, paused) {
+                            base = last_position;
+                            main = Some(Voice { player: p, gain: old.gain, target: old.target });
+                        }
+                    }
                 }
             }
         }

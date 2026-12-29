@@ -14,7 +14,7 @@
 // Files are saved as  <music folder>\<Album>\<Title>.m4a  and an existing file with the same name is
 // replaced (the new file is written next to it first and then swapped in, so nothing old is kept).
 
-use crate::{glass_shape, sidebar_row, winsys, WulfifyApp};
+use crate::{cards, glass_shape, sidebar_row, winsys, WulfifyApp};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+#[path = "spotify.rs"]
+mod spotify;
 
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 // The unpacked ("onedir") Windows build. The single yt-dlp.exe has to unpack a whole Python runtime to a
@@ -41,6 +44,8 @@ pub struct YtResult {
     pub id: String,
     pub title: String,
     pub channel: String,
+    // Known for songs from YouTube Music, else empty.
+    pub album: String,
     pub duration: f64,
     // Found on the Songs tab (square cover art) rather than Videos (16:9).
     pub music: bool,
@@ -66,6 +71,8 @@ struct Job {
     video_id: String,
     meta: Meta,
     root: PathBuf,
+    // From a playlist import: kept in the waiting folder instead of going into the library.
+    waiting: bool,
 }
 
 #[derive(Default, Clone)]
@@ -81,6 +88,14 @@ pub enum YtMsg {
     Progress(u64, f32, &'static str),
     Done(u64, PathBuf, Option<PathBuf>),
     Failed(u64, String),
+    // Playlist import (spotify.rs): the songs of a playlist, YouTube results for one of them, a download
+    // that arrived in the waiting folder, and a song read from that folder.
+    SpotList(Result<spotify::Compared, String>),
+    SpotHits(u64, usize, Result<Vec<YtResult>, String>),
+    Waiting(u64, PathBuf),
+    WaitSong(spotify::WaitSong),
+    // A waiting song was moved into the music folder (or not): its old path, title, new file and new cover.
+    WaitSaved(PathBuf, String, Result<(PathBuf, Option<PathBuf>), String>),
 }
 
 pub struct JobView {
@@ -132,6 +147,7 @@ pub struct YtState {
     hover: Option<(String, Instant)>,
     // The switch to the faster yt-dlp was started this session (it happens once, by itself).
     upgrade_tried: bool,
+    spot: spotify::Spot,
 }
 
 impl YtState {
@@ -140,9 +156,10 @@ impl YtState {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, String)>();
         let thumb_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
-        {
-            let tx = tx.clone();
-            let ctx = ctx.clone();
+        // Two downloads at a time.
+        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        for _ in 0..2 {
+            let (job_rx, tx, ctx) = (job_rx.clone(), tx.clone(), ctx.clone());
             std::thread::spawn(move || download_worker(job_rx, tx, ctx));
         }
         {
@@ -156,7 +173,7 @@ impl YtState {
             query: String::new(), music: true, searching: false, seq: 0, results: Vec::new(), error: String::new(),
             thumbs: HashMap::new(), thumb_req: HashSet::new(), jobs: Vec::new(), next_id: 1, dialog: None,
             installing: false, install_msg: String::new(), tools_ok: tools_ready(), focus: true,
-            info_cache: HashMap::new(), info_busy: HashSet::new(), hover: None, upgrade_tried: false,
+            info_cache: HashMap::new(), info_busy: HashSet::new(), hover: None, upgrade_tried: false, spot: spotify::Spot::default(),
         }
     }
 }
@@ -357,6 +374,13 @@ fn json_str(v: &serde_json::Value, keys: &[&str]) -> String {
 }
 
 fn search(query: String, music: bool) -> Result<Vec<YtResult>, String> {
+    // Songs: asked from YouTube Music directly, because yt-dlp's list leaves out the artist and length. If
+    // that ever stops working, yt-dlp still finds them.
+    if music {
+        if let Ok(hits) = crate::spotlink::music_search(&query) {
+            return Ok(hits.into_iter().take(RESULTS).map(|h| YtResult { id: h.id, title: h.title, channel: h.artist, album: h.album, duration: h.dur, music: true }).collect());
+        }
+    }
     let target = if music { format!("https://music.youtube.com/search?q={}#songs", url_encode(&query)) } else { format!("ytsearch{RESULTS}:{query}") };
     let mut c = ytdlp_cmd();
     c.arg("--flat-playlist").arg("-J").arg("--playlist-end").arg(RESULTS.to_string()).arg(target);
@@ -371,7 +395,7 @@ fn search(query: String, music: bool) -> Result<Vec<YtResult>, String> {
             if title.is_empty() { continue; }
             let channel = json_str(e, &["artists", "artist", "channel", "uploader"]);
             let duration = e.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
-            res.push(YtResult { id, title, channel, duration, music });
+            res.push(YtResult { id, title, channel, album: String::new(), duration, music });
         }
     }
     if res.is_empty() { return Err("No results.".into()); }
@@ -484,12 +508,14 @@ fn clear_tmp(id: u64) {
     }
 }
 
-fn download_worker(rx: Receiver<Job>, tx: Sender<YtMsg>, ctx: egui::Context) {
-    while let Ok(job) = rx.recv() {
+fn download_worker(rx: std::sync::Arc<std::sync::Mutex<Receiver<Job>>>, tx: Sender<YtMsg>, ctx: egui::Context) {
+    loop {
+        let job = rx.lock().ok().and_then(|g| g.recv().ok());
+        let Some(job) = job else { return };
         let id = job.id;
         let res = run_job(&job, &tx, &ctx);
         clear_tmp(id);
-        let _ = tx.send(match res { Ok((p, c)) => YtMsg::Done(id, p, c), Err(e) => YtMsg::Failed(id, e) });
+        let _ = tx.send(match res { Ok((p, _)) if job.waiting => YtMsg::Waiting(id, p), Ok((p, c)) => YtMsg::Done(id, p, c), Err(e) => YtMsg::Failed(id, e) });
         ctx.request_repaint();
     }
 }
@@ -500,7 +526,7 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
     let tmp = tmp_dir();
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     clear_tmp(job.id);
-    let ffmpeg = ffmpeg_path().ok_or("ffmpeg is missing. Use Settings > App > Download YouTube tools.")?;
+    let ffmpeg = ffmpeg_path().ok_or("ffmpeg is missing. Use Settings > YouTube > Download.")?;
 
     // 1. Download the audio (format 140 is YouTube's 128 kbps AAC).
     progress(0.0, "Downloading");
@@ -554,6 +580,22 @@ fn run_job(job: &Job, tx: &Sender<YtMsg>, ctx: &egui::Context) -> Result<(PathBu
     // 3. Cover and tags.
     progress(0.95, "Tagging");
     let cover_img = load_cover(&job.meta.cover, &job.video_id);
+    if job.waiting {
+        // A playlist import: what YouTube Music knows about the album is filled in, and the song goes to the
+        // waiting folder until its details have been looked at.
+        let mut meta = job.meta.clone();
+        if meta.album.trim().is_empty() || meta.year.trim().is_empty() {
+            let info = fetch_info(&job.video_id);
+            if meta.album.trim().is_empty() { meta.album = info.album; }
+            if meta.year.trim().is_empty() { meta.year = info.year; }
+        }
+        write_tags(&clean, &meta, cover_img.as_ref().and_then(jpeg_bytes))?;
+        let dest = spotify::waiting_path(&meta, &job.video_id);
+        std::fs::create_dir_all(spotify::waiting_dir()).map_err(|e| e.to_string())?;
+        std::fs::copy(&clean, &dest).map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+        progress(1.0, "Done");
+        return Ok((dest, None));
+    }
     write_tags(&clean, &job.meta, cover_img.as_ref().and_then(jpeg_bytes))?;
 
     // 4. Into the album folder, replacing any file with the same name.
@@ -674,8 +716,16 @@ impl WulfifyApp {
                 YtMsg::Failed(id, e) => {
                     let title = self.yt.jobs.iter().find(|j| j.id == id).map(|j| j.title.clone()).unwrap_or_default();
                     self.yt.jobs.retain(|j| j.id != id);
-                    self.toast(format!("Could not save \"{title}\": {e}"));
+                    if !self.on_import_failed(id, &e) { self.toast(format!("Could not save \"{title}\": {e}")); }
                 }
+                YtMsg::SpotList(r) => self.on_spot_list(r),
+                YtMsg::SpotHits(gen, i, r) => self.on_spot_hits(gen, i, r),
+                YtMsg::Waiting(id, path) => {
+                    self.yt.jobs.retain(|j| j.id != id);
+                    self.on_waiting_done(id, path);
+                }
+                YtMsg::WaitSong(s) => self.on_wait_song(s),
+                YtMsg::WaitSaved(p, t, r) => self.on_wait_saved(p, t, r),
             }
         }
         for (title, path, cover) in done { self.add_downloaded_song(&title, path, cover); }
@@ -694,6 +744,21 @@ impl WulfifyApp {
 
     // A finished download goes straight into the library, so All tracks, Albums and Artists update.
     fn add_downloaded_song(&mut self, title: &str, path: PathBuf, new_cover: Option<PathBuf>) {
+        let (server_mode, on_server, added_new) = self.add_song_quiet(&path, new_cover);
+        self.library.save();
+        self.browse_cache = None;
+        if server_mode {
+            self.toast(if on_server { format!("Updated \"{title}\". The server copy refreshes shortly.") } else { format!("Saved \"{title}\". It shows up when Jellyfin adds it (usually within a minute or two).") });
+            self.notify_server(vec![(path, if on_server { "Modified" } else { "Created" })]);
+        } else {
+            self.toast(if added_new { format!("Saved \"{title}\" to your library") } else { format!("Updated \"{title}\"") });
+        }
+    }
+
+    // The library part of the above, without saving the library or telling anyone (for many songs at once).
+    // Returns (with a Jellyfin server, the server has this file already, new in the library).
+    fn add_song_quiet(&mut self, path: &Path, new_cover: Option<PathBuf>) -> (bool, bool, bool) {
+        let path = path.to_path_buf();
         if let Some(hidden) = crate::library::forget_cover(&path) {
             let k = hidden.to_string_lossy().to_string();
             self.forget_cover_tex(&k);
@@ -722,19 +787,12 @@ impl WulfifyApp {
                 added_new = self.library.add_paths(vec![p]) > 0;
             }
         }
-        self.library.save();
-        self.browse_cache = None;
-        if server_mode {
-            let on_server = self.server_has_file(&path);
-            self.toast(if on_server { format!("Updated \"{title}\". The server copy refreshes shortly.") } else { format!("Saved \"{title}\". It shows up when Jellyfin adds it (usually within a minute or two).") });
-            self.notify_server(vec![(path, if on_server { "Modified" } else { "Created" })]);
-        } else {
-            self.toast(if added_new { format!("Saved \"{title}\" to your library") } else { format!("Updated \"{title}\"") });
-        }
+        let on_server = server_mode && self.server_has_file(&path);
+        (server_mode, on_server, added_new)
     }
 
     // Ctrl+F on the YouTube page.
-    pub(crate) fn yt_focus(&mut self) { self.yt.focus = true; }
+    pub(crate) fn yt_focus(&mut self) { self.yt.spot.open = false; self.yt.focus = true; }
 
     pub(crate) fn start_tools_install(&mut self) {
         if self.yt.installing { return; }
@@ -744,36 +802,35 @@ impl WulfifyApp {
         std::thread::spawn(move || install_tools(tx, ctx));
     }
 
-    // Settings > App, YouTube part.
+    // Settings > YouTube
     pub(crate) fn youtube_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("YouTube downloads").strong().family(crate::bold_family()));
-        ui.horizontal(|ui| {
-            ui.label("Music folder");
-            ui.add(egui::TextEdit::singleline(&mut self.music_root).desired_width(220.0));
-            if ui.button("Browse...").clicked() {
-                if let Some(f) = rfd::FileDialog::new().pick_folder() { self.music_root = f.display().to_string(); }
-            }
+        cards::heading(ui, "Where songs go");
+        cards::card(ui, |ui| {
+            let mut pick = false;
+            cards::row(ui, "Music folder", "Songs are saved in a folder per album.", 330.0, |ui| {
+                if ui.add(cards::small_button("Browse...")).clicked() { pick = true; }
+                ui.add(egui::TextEdit::singleline(&mut self.music_root).desired_width(200.0));
+            });
+            if pick { if let Some(f) = rfd::FileDialog::new().pick_folder() { self.music_root = f.display().to_string(); } }
         });
-        ui.label(egui::RichText::new("Songs are saved as <music folder>\\<album>\\<title>.m4a").size(12.0).color(crate::theme::muted()));
-        ui.add_space(6.0);
-        let have_yt = ytdlp_path().is_file();
-        if ytdlp_needs_upgrade() {
-            ui.label(egui::RichText::new("A faster-starting yt-dlp is available: press Update yt-dlp for quicker searches.").size(12.0).color(crate::theme::accent()));
-        }
-        let ff = ffmpeg_path();
-        ui.label(egui::RichText::new(format!(
-            "yt-dlp: {}   QuickJS: {}   ffmpeg: {}",
-            if have_yt { "installed" } else { "missing" },
-            if qjs_path().is_file() { "installed" } else { "missing" },
-            match &ff { Some(p) if p.starts_with(tools_dir()) => "installed", Some(_) => "found on PATH", None => "missing" },
-        )).size(12.0).color(crate::theme::muted()));
-        ui.horizontal(|ui| {
-            let label = if have_yt && ff.is_some() { "Update yt-dlp" } else { "Download YouTube tools" };
-            if ui.add_enabled(!self.yt.installing, egui::Button::new(label)).clicked() { self.start_tools_install(); }
-            if self.yt.installing { ui.spinner(); }
+        cards::heading(ui, "Helper programs");
+        cards::card(ui, |ui| {
+            let have_yt = ytdlp_path().is_file();
+            let ff = ffmpeg_path();
+            let state = |ok: bool| if ok { "Installed" } else { "Missing" };
+            let val = |ui: &mut egui::Ui, s: &str| { ui.label(egui::RichText::new(s).size(13.5).color(crate::theme::muted())); };
+            cards::row(ui, "yt-dlp", "Searches and downloads", 130.0, |ui| val(ui, state(have_yt)));
+            cards::row(ui, "QuickJS", "Needed by yt-dlp for YouTube", 130.0, |ui| val(ui, state(qjs_path().is_file())));
+            cards::row(ui, "ffmpeg", "Cleans up the audio file", 130.0, |ui| val(ui, match &ff { Some(p) if !p.starts_with(tools_dir()) => "Found on this PC", x => state(x.is_some()) }));
+            let ready = have_yt && ff.is_some();
+            let hint = if !self.yt.install_msg.is_empty() { self.yt.install_msg.clone() }
+                else if ready { "If searches or downloads stop working, updating usually fixes it.".to_string() }
+                else { "About 30 MB, plus 130 MB for ffmpeg if you don't have it.".to_string() };
+            let busy = self.yt.installing;
+            if cards::row(ui, if ready { "Update yt-dlp" } else { "Download them" }, &hint, 120.0, |ui| {
+                if busy { ui.spinner(); false } else { ui.add(cards::small_button(if ready { "Update" } else { "Download" })).clicked() }
+            }) { self.start_tools_install(); }
         });
-        if !self.yt.install_msg.is_empty() { ui.label(egui::RichText::new(&self.yt.install_msg).size(12.0).color(crate::theme::muted())); }
-        ui.label(egui::RichText::new("About 30 MB for yt-dlp and QuickJS, plus about 130 MB for ffmpeg if it is not already installed.").size(11.0).color(crate::theme::muted()));
     }
 
     // Sidebar row plus the download queue under it (only while something is downloading).
@@ -786,6 +843,7 @@ impl WulfifyApp {
         let sub = if self.yt.jobs.is_empty() { "Search & download".to_string() } else { format!("{} downloading", self.yt.jobs.len()) };
         if sidebar_row(ui, "search", "YouTube", &sub, self.active_playlist.is_none() && self.yt_view, compact).clicked() {
             self.active_playlist = None;
+            self.show_lyrics = false;
             self.liked_view = false;
             self.dl_view = false;
             self.browse = crate::Browse::None;
@@ -795,7 +853,8 @@ impl WulfifyApp {
         }
         if compact || self.yt.jobs.is_empty() { return; }
         ui.add_space(2.0);
-        for j in &self.yt.jobs {
+        // The first few; an import can have hundreds waiting.
+        for j in self.yt.jobs.iter().take(4) {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let p = ui.painter().with_clip_rect(rect);
             p.text(egui::pos2(rect.left() + 10.0, rect.top() + 9.0), egui::Align2::LEFT_CENTER, &j.title, egui::FontId::proportional(12.5), crate::theme::text());
@@ -804,6 +863,7 @@ impl WulfifyApp {
             p.rect_filled(bar, 2.0, crate::theme::controls());
             p.rect_filled(egui::Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * j.pct.clamp(0.0, 1.0), bar.bottom())), 2.0, crate::theme::accent());
         }
+        if self.yt.jobs.len() > 4 { ui.label(egui::RichText::new(format!("   and {} more", self.yt.jobs.len() - 4)).size(12.0).color(crate::theme::muted())); }
     }
 
     fn start_search(&mut self) {
@@ -821,12 +881,14 @@ impl WulfifyApp {
     }
 
     fn open_save_dialog(&mut self, r: YtResult) {
-        let (title, artist) = clean_title(&r.title, &r.channel);
+        // A YouTube Music song comes with proper names; a video's title has to be taken apart.
+        let (title, artist) = if r.music && !r.channel.is_empty() { (r.title.clone(), r.channel.clone()) } else { clean_title(&r.title, &r.channel) };
+        let album = r.album.clone();
         self.yt.seq += 1;
         let seq = self.yt.seq;
-        let meta = Meta { title: title.clone(), artist: artist.clone(), album: String::new(), album_artist: String::new(), year: String::new(), track: String::new(), cover: CoverChoice::Thumbnail, sponsorblock: true };
+        let meta = Meta { title: title.clone(), artist: artist.clone(), album: album.clone(), album_artist: String::new(), year: String::new(), track: String::new(), cover: CoverChoice::Thumbnail, sponsorblock: true };
         let id = r.id.clone();
-        self.yt.dialog = Some(Dialog { result: r, meta, auto: [title, artist, String::new(), String::new()], info_seq: seq, loading_info: true, folder_for: "\u{0}".into(), folder_cover: None, cover_picked: false });
+        self.yt.dialog = Some(Dialog { result: r, meta, auto: [title, artist, album, String::new()], info_seq: seq, loading_info: true, folder_for: "\u{0}".into(), folder_cover: None, cover_picked: false });
         // Already fetched (while hovering, or opened before): fill it in straight away.
         if let Some(info) = self.yt.info_cache.get(&id).cloned() {
             let _ = self.yt.tx.send(YtMsg::Info(id, info));
@@ -854,6 +916,7 @@ impl WulfifyApp {
             self.yt.upgrade_tried = true;
             self.start_tools_install();
         }
+        self.read_waiting_once();
         let rect = ui.max_rect();
         ui.painter().add(glass_shape(ctx, rect, 20.0));
         let mut to_open: Option<YtResult> = None;
@@ -862,17 +925,23 @@ impl WulfifyApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("YouTube").size(26.0).strong().family(crate::bold_family()));
                 ui.add_space(16.0);
-                let te = ui.add(egui::TextEdit::singleline(&mut self.yt.query).hint_text("Search songs, artists, albums...  (Ctrl+F)").desired_width((ui.available_width() - 250.0).max(120.0)));
-                if self.yt.focus { te.request_focus(); self.yt.focus = false; }
-                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { do_search = true; }
+                let importing = self.yt.spot.open;
+                if !importing {
+                    let te = ui.add(egui::TextEdit::singleline(&mut self.yt.query).hint_text("Search songs, artists, albums...  (Ctrl+F)").desired_width((ui.available_width() - 430.0).max(120.0)));
+                    if self.yt.focus { te.request_focus(); self.yt.focus = false; }
+                    if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { do_search = true; }
+                }
                 // Active tab: white with black text. Inactive: dark with white text.
                 let tab = |label: &str, active: bool| {
                     let (fill, text) = if active { (crate::theme::text(), egui::Color32::BLACK) } else { (egui::Color32::from_rgb(18, 18, 22), crate::theme::text()) };
                     egui::Button::new(egui::RichText::new(label).color(text)).fill(fill).stroke(egui::Stroke::new(1.0_f32, crate::theme::controls_light())).rounding(egui::Rounding::same(14.0))
                 };
-                if ui.add(tab("Songs", self.yt.music)).on_hover_text("YouTube Music: studio versions").clicked() && !self.yt.music { self.yt.music = true; do_search = true; }
-                if ui.add(tab("Videos", !self.yt.music)).on_hover_text("Regular YouTube").clicked() && self.yt.music { self.yt.music = false; do_search = true; }
-                if ui.add_enabled(self.yt.tools_ok && !self.yt.searching, egui::Button::new("Search")).clicked() { do_search = true; }
+                if ui.add(tab("Songs", self.yt.music && !importing)).on_hover_text("YouTube Music: studio versions").clicked() { self.yt.spot.open = false; if !self.yt.music { self.yt.music = true; do_search = true; } }
+                if ui.add(tab("Videos", !self.yt.music && !importing)).on_hover_text("Regular YouTube").clicked() { self.yt.spot.open = false; if self.yt.music { self.yt.music = false; do_search = true; } }
+                let waiting = self.spot_count();
+                let label = if waiting > 0 { format!("Spotify playlist ({waiting})") } else { "Spotify playlist".to_string() };
+                if ui.add(tab(&label, importing)).on_hover_text("Find the songs of a Spotify playlist that you don't have yet").clicked() { self.yt.spot.open = true; }
+                if !importing && ui.add_enabled(self.yt.tools_ok && !self.yt.searching, egui::Button::new("Search")).clicked() { do_search = true; }
             });
             ui.add_space(10.0);
             if !self.yt.tools_ok {
@@ -884,6 +953,7 @@ impl WulfifyApp {
                 if !self.yt.install_msg.is_empty() { ui.label(egui::RichText::new(&self.yt.install_msg).color(crate::theme::muted())); }
                 return;
             }
+            if self.yt.spot.open { self.spotify_page(ctx, ui); return; }
             if self.yt.searching { ui.horizontal(|ui| { ui.spinner(); ui.label(egui::RichText::new("Searching...").color(crate::theme::muted())); }); }
             if !self.yt.error.is_empty() { ui.label(egui::RichText::new(&self.yt.error).color(crate::theme::muted())); }
             if self.yt.results.is_empty() && !self.yt.searching && self.yt.error.is_empty() {
@@ -1052,7 +1122,7 @@ impl WulfifyApp {
             let id = self.yt.next_id;
             self.yt.next_id += 1;
             self.yt.jobs.push(JobView { id, title: d.meta.title.trim().to_string(), pct: 0.0, stage: "Waiting" });
-            let _ = self.yt.job_tx.send(Job { id, video_id: d.result.id.clone(), meta: d.meta.clone(), root });
+            let _ = self.yt.job_tx.send(Job { id, video_id: d.result.id.clone(), meta: d.meta.clone(), root, waiting: false });
             return;
         }
         if open && !cancel { self.yt.dialog = Some(d); }

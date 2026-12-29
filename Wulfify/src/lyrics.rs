@@ -490,13 +490,18 @@ fn write_cache(title: &str, artist: &str, st: &State) {
 // Looks the lyrics up in the background and saves them, without showing anything. Used when a song
 // starts (and for the song after it), so opening the lyrics is instant.
 pub fn prefetch(title: String, artist: String, dur: f64) {
-    if title.trim().is_empty() { return; }
+    if title.trim().is_empty() || crate::ownlyrics::text_for(&title, &artist).is_some() { return; }
     if cache_path(&title, &artist).map_or(true, |p| p.exists()) { return; }
     thread::spawn(move || { let _ = lookup(title, artist, dur); });
 }
 
 pub fn fetch(title: String, artist: String, dur: f64, path: PathBuf, tx: Sender<(PathBuf, State)>) {
     thread::spawn(move || {
+        // Lyrics you added yourself come first.
+        if let Some(st) = crate::ownlyrics::state_for(&title, &artist) {
+            let _ = tx.send((path, st));
+            return;
+        }
         if let Some(st) = read_cache(&title, &artist) {
             let _ = tx.send((path, st));
             return;

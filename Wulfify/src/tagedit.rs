@@ -282,7 +282,7 @@ impl WulfifyApp {
                     });
                     ui.add_space(4.0);
                     if e.server_only {
-                        ui.label(egui::RichText::new("The file is not reachable from this PC, so only the details on your Jellyfin server are changed (needs an administrator account). Set Settings > App > Music folder to the server's music folder to edit the file itself.").size(11.0).color(crate::theme::muted()));
+                        ui.label(egui::RichText::new("The file is not reachable from this PC, so only the details on your Jellyfin server are changed (needs an administrator account). Set Settings > YouTube > Music folder to the server's music folder to edit the file itself.").size(11.0).color(crate::theme::muted()));
                     } else {
                         ui.label(egui::RichText::new(e.file.display().to_string()).size(11.0).color(crate::theme::muted()));
                     }
