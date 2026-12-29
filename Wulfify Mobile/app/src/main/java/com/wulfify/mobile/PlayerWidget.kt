@@ -101,6 +101,9 @@ object PlayerWidget {
     private var lastProgress = -1
     private var lastChronoBase = 0L
     private var lastTick = 0L
+    // What the widgets show right now, to notice when that is no longer what is playing.
+    private var drawn: List<Any?> = emptyList()
+    private var drawnAt = 0L
 
     // Cover for the song shown: rounded once, then reused.
     private var artKey: String? = null
@@ -112,10 +115,30 @@ object PlayerWidget {
         if (started) return
         started = true
         val app = ctx.applicationContext
+        watchScreen(app)
         Store.scope.launch {
             snapshotFlow {
                 listOf(Engine.current?.key, Engine.isPlaying, Engine.shuffle, Engine.repeatMode, Engine.duration.toLong(), PlaybackService.running)
             }.distinctUntilChanged().collect { refresh(app, force = false) }
+        }
+    }
+
+    private fun signature(s: Snap): List<Any?> =
+        listOf(s.key, s.title, s.playing, s.ticking, s.shuffle, s.repeat, s.durMs / 1000L, s.live, artKey == s.key && art != null)
+
+    // Draws the widgets again when the screen comes on or the phone is unlocked, so what is there when the
+    // home screen appears is always the song that is playing now.
+    private fun watchScreen(app: Context) {
+        val r = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { refresh(app, force = true) }
+        }
+        val f = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED)
+            else app.registerReceiver(r, f)
         }
     }
 
@@ -177,6 +200,8 @@ object PlayerWidget {
         }
         lastProgress = s.progress
         lastChronoBase = SystemClock.elapsedRealtime() - s.posMs
+        drawn = signature(s)
+        drawnAt = SystemClock.elapsedRealtime()
     }
 
     // Called by the player's clock: moves the progress bar (once a second at most, only while the screen
@@ -190,6 +215,9 @@ object PlayerWidget {
         val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) return
         val s = snap()
+        // Something changed without the widget being told, or it has been a while: draw all of it again.
+        // (A small update that a launcher misses while its home screen is hidden is lost; this puts it right.)
+        if (signature(s) != drawn || (s.playing && now - drawnAt > 60_000L)) { refresh(app, force = false); return }
         val base = now - s.posMs
         val jumped = abs(base - lastChronoBase) > CHRONO_DRIFT_MS && (s.playing || abs(base - lastChronoBase) > CHRONO_DRIFT_MS * 2)
         if (s.progress == lastProgress && !jumped) return
@@ -339,6 +367,8 @@ object PlayerWidget {
                 ctx.imageLoader.execute(req).drawable?.toBitmap()
             }.getOrNull()
             val rounded = if (bmp != null) kotlinx.coroutines.withContext(Dispatchers.Default) { rounded(bmp, 320, 64f) } else null
+            // Another song came along while this cover was loading.
+            if (snap().key != key) return@launch
             artKey = key
             art = rounded
             refresh(ctx, force = false)

@@ -341,21 +341,24 @@ fun Title(text: String, size: Int = 28, modifier: Modifier = Modifier) {
 
 @Composable
 fun Muted(text: String, size: Int = 12, modifier: Modifier = Modifier, maxLines: Int = 1) {
-    Text(text, modifier, color = MUTED, fontSize = size.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+    // Longer notes get lines that belong together (the default spacing is made for 16 sp text).
+    val line = if (maxLines > 1) (size * 1.35f).sp else androidx.compose.ui.unit.TextUnit.Unspecified
+    Text(text, modifier, color = MUTED, fontSize = size.sp, lineHeight = line, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
 fun Pill(text: String, icon: ImageVector? = null, primary: Boolean = false, active: Boolean = false, small: Boolean = false, onClick: () -> Unit) {
     val bg = if (primary) ACCENT else if (active) CONTROLS_LIGHT else CONTROLS
     val fg = if (primary) onColor(ACCENT) else TEXT
-    // small: the sort chips (lower and a little narrower than the action pills).
+    // small: sort chips, filters and tabs. The line height is set because the default one (24 sp) is about
+    // twice the height of this text, which made every pill much taller than its padding says.
     Row(
         Modifier.clip(RoundedCornerShape(50)).background(bg).clickable(onClick = onClick)
-            .padding(horizontal = if (small) 11.dp else 14.dp, vertical = if (small) 5.dp else 9.dp),
+            .padding(horizontal = if (small) 10.dp else 12.dp, vertical = if (small) 5.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (small) 4.dp else 6.dp),
     ) {
-        if (icon != null) Icon(icon, null, tint = fg, modifier = Modifier.size(if (small) 15.dp else 18.dp))
-        Text(text, color = fg, fontSize = if (small) 12.sp else 13.sp, maxLines = 1)
+        if (icon != null) Icon(icon, null, tint = fg, modifier = Modifier.size(if (small) 13.dp else 16.dp))
+        Text(text, color = fg, fontSize = if (small) 12.sp else 13.sp, lineHeight = if (small) 15.sp else 17.sp, maxLines = 1)
     }
 }
 

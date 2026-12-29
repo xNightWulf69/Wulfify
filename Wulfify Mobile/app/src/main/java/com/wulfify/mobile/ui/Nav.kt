@@ -32,7 +32,7 @@ object Nav {
     var detail by mutableStateOf<Detail?>(null)
     var showNow by mutableStateOf(false)
     var showSettings by mutableStateOf(false)
-    var settingsTab by mutableStateOf(0)
+    var settingsTab by mutableStateOf(-1) // the open section (SettingsScreen.kt); -1 = the list of sections
     var showQueue by mutableStateOf(false)
     var showDevices by mutableStateOf(false)
     var menu by mutableStateOf<TrackMenuReq?>(null)

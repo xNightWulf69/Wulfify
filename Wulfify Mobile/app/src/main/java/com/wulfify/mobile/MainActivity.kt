@@ -33,6 +33,12 @@ class MainActivity : ComponentActivity() {
         setContent { WulfifyTheme { MainScreen() } }
     }
 
+    // Leaving the app (usually to the home screen): the widget is about to be seen.
+    override fun onStop() {
+        super.onStop()
+        PlayerWidget.refresh(this, force = true)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         openFrom(intent)

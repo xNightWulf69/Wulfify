@@ -79,6 +79,7 @@ import com.wulfify.mobile.Browse
 import com.wulfify.mobile.Downloads
 import com.wulfify.mobile.Engine
 import com.wulfify.mobile.Lyrics
+import com.wulfify.mobile.OwnLyrics
 import com.wulfify.mobile.PlaylistSync
 import com.wulfify.mobile.LyricsState
 import com.wulfify.mobile.Media
@@ -262,20 +263,35 @@ fun NowPlayingScreen() {
 @Composable
 fun LyricsPanel(t: com.wulfify.mobile.Track) {
     var attempt by remember(t.key) { mutableStateOf(0) }
-    val state by produceState<LyricsState>(LyricsState.Loading, t.key, attempt) {
+    val state by produceState<LyricsState>(LyricsState.Loading, t.key, attempt, OwnLyrics.version) {
         value = LyricsState.Loading
         if (attempt > 0) Lyrics.forget(t)
         value = Lyrics.get(t)
     }
     var settingsOpen by remember { mutableStateOf(false) }
+    // Your own lyrics: the text being edited (null = closed). A file opens in the same window to check first.
+    var editing by remember(t.key) { mutableStateOf<String?>(null) }
+    val own = remember(t.key, OwnLyrics.version) { OwnLyrics.textFor(t) }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val pickFile = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val text = OwnLyrics.readFile(ctx, uri)
+            if (text != null) editing = text else Engine.toast("Could not read lyrics from that file")
+        }
+    }
+    // Phones don't know what a .lrc file is, so any file can be picked.
+    val loadFile: () -> Unit = { pickFile.launch(arrayOf("*/*")) }
+    editing?.let { text -> OwnLyricsDialog(t, text, own != null, loadFile) { editing = null } }
     val offset = Store.offsets[Lyrics.syncKey(t)] ?: Store.offsets[t.key] ?: 0.0
     val font = Store.settings.lyricsFont
 
     Box(Modifier.fillMaxSize()) {
         when (val s = state) {
             is LyricsState.Loading -> Center("Looking for lyrics...")
-            is LyricsState.NotFound -> Retry("No lyrics found for this song") { attempt++ }
-            is LyricsState.Failed -> Retry(s.msg) { attempt++ }
+            is LyricsState.NotFound -> Retry("No lyrics found for this song", { editing = "" }) { attempt++ }
+            is LyricsState.Failed -> Retry(s.msg, { editing = "" }) { attempt++ }
             is LyricsState.Plain -> LazyColumn(Modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 28.dp)) {
                 item { Text(s.text, color = TEXT, fontSize = font.sp, lineHeight = (font * 1.4f).sp, fontWeight = FontWeight.SemiBold) }
             }
@@ -358,17 +374,58 @@ fun LyricsPanel(t: com.wulfify.mobile.Track) {
                         font, { v -> Store.updateSettings { it.copy(lyricsFont = v) } }, valueRange = 16f..40f,
                         colors = SliderDefaults.colors(thumbColor = TEXT, activeTrackColor = ACCENT),
                     )
+                    Text(if (own != null) "Showing your own lyrics" else "Use your own lyrics", color = TEXT, fontSize = 14.sp)
+                    Row(Modifier.padding(top = 8.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("Load file") { settingsOpen = false; loadFile() }
+                        Pill(if (own != null) "Edit" else "Paste") { settingsOpen = false; editing = own ?: "" }
+                    }
                 }
             }
         }
     }
 }
 
+// Paste, check or change the lyrics of a song. Lines that start with a time become synced lyrics.
 @Composable
-private fun Retry(text: String, onRetry: () -> Unit) {
+private fun OwnLyricsDialog(t: com.wulfify.mobile.Track, start: String, had: Boolean, onFile: () -> Unit, close: () -> Unit) {
+    var text by remember(start) { mutableStateOf(start) }
+    val tidy = remember(text) { OwnLyrics.tidy(text) }
+    val kind = remember(tidy) {
+        if (tidy.isEmpty()) "Synced lyrics need a time at the start of each line, like [00:12.50]"
+        else when (val s = OwnLyrics.toState(tidy)) {
+            is LyricsState.Synced -> "Synced lyrics, ${s.lines.size} lines"
+            else -> "Static lyrics (no line times found)"
+        }
+    }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Your lyrics") },
+        text = {
+            Column {
+                Text("${t.title} \u00b7 ${t.artist}", color = MUTED, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.OutlinedTextField(
+                    text, { text = it }, Modifier.fillMaxWidth().height(260.dp),
+                    placeholder = { Text("Paste the lyrics here") },
+                )
+                Text(kind, color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                Row {
+                    TextButton(onFile) { Text("Load file") }
+                    if (had) TextButton({ OwnLyrics.save(t, ""); close() }) { Text("Remove mine") }
+                }
+            }
+        },
+        confirmButton = { TextButton({ OwnLyrics.save(t, tidy); close() }, enabled = tidy.isNotEmpty()) { Text("Save") } },
+        dismissButton = { TextButton(close) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun Retry(text: String, onOwn: () -> Unit, onRetry: () -> Unit) {
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(text, color = MUTED, fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp))
         TextButton(onRetry) { Text("Retry", color = TEXT) }
+        TextButton(onOwn) { Text("Add your own", color = TEXT) }
     }
 }
 

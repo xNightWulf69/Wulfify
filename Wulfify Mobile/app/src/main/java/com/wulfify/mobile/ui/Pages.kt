@@ -74,7 +74,7 @@ fun TopBar(title: String) {
         androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(com.wulfify.mobile.R.drawable.icon), null, Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)))
         Spacer(Modifier.width(10.dp))
         Text(title, color = TEXT, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        Box(Modifier.size(44.dp).clip(CircleShape).clickable { Nav.settingsTab = 0; Nav.showSettings = true }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(44.dp).clip(CircleShape).clickable { Nav.settingsTab = -1; Nav.showSettings = true }, contentAlignment = Alignment.Center) {
             Icon(Icons.Rounded.Settings, "Settings", tint = TEXT)
         }
     }
@@ -318,7 +318,7 @@ fun SearchPage() {
             )
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-            Pill("Downloaded only", if (dlOnly) WulfIcons.Downloaded else WulfIcons.Download, active = dlOnly) { dlOnly = !dlOnly }
+            Pill("Downloaded only", if (dlOnly) WulfIcons.Downloaded else WulfIcons.Download, active = dlOnly, small = true) { dlOnly = !dlOnly }
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 12.dp)) {
             if (query.isNotEmpty() && tracks.isEmpty() && artists.isEmpty() && albums.isEmpty() && playlists.isEmpty()) item { EmptyNote("No results") }

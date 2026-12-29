@@ -171,6 +171,7 @@ class PlaybackService : MediaSessionService() {
         session = null
         if (inst === this) inst = null
         running = false
+        PlayerWidget.refresh(this, force = true)
         super.onDestroy()
     }
 }

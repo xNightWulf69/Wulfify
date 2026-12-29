@@ -81,7 +81,7 @@ fun HomePage() {
         HomeTile("downloaded", "Downloaded", WulfIcons.Downloaded, 1) { Nav.tab = Nav.LIBRARY; Nav.detail = Detail.Downloaded },
         HomeTile("wrapped", "Your Wrapped", Icons.Rounded.AutoAwesome, 0) { Nav.tab = Nav.WRAPPED },
         HomeTile("health", "Library health", Icons.Rounded.HealthAndSafety, 1) { Nav.tab = Nav.HEALTH },
-        HomeTile("settings", "Settings", Icons.Rounded.Settings, 3) { Nav.settingsTab = 0; Nav.showSettings = true },
+        HomeTile("settings", "Settings", Icons.Rounded.Settings, 3) { Nav.settingsTab = -1; Nav.showSettings = true },
     )
     // Stats.version changes after every counted play, so the list refreshes by itself.
     val ver = Stats.version
@@ -175,7 +175,7 @@ fun WrappedPage() {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             periods.forEachIndexed { i, p ->
                 val label = when (i) { 0 -> "This year"; 1 -> "This month"; else -> p.label() }
-                Pill(label, active = i == periodIdx) { periodIdx = i }
+                Pill(label, active = i == periodIdx, small = true) { periodIdx = i }
             }
         }
         val r = rep
@@ -205,7 +205,7 @@ fun WrappedPage() {
             item { Section("Top") }
             item {
                 Row(Modifier.padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Songs", "Artists", "Albums").forEachIndexed { i, s -> Pill(s, active = topKind == i) { topKind = i } }
+                    listOf("Songs", "Artists", "Albums").forEachIndexed { i, s -> Pill(s, active = topKind == i, small = true) { topKind = i } }
                 }
             }
             val list = when (topKind) { 0 -> r.topSongs; 1 -> r.topArtists; else -> r.topAlbums }.take(10)
@@ -283,9 +283,9 @@ fun HealthPage() {
         if (s == null) { EmptyNote("Checking ${Store.tracks.size} songs..."); return@Column }
         Muted(if (s.issues == 0) "All ${s.songs} songs look good." else "${s.issues} thing(s) to look at in ${s.songs} songs.", 13, Modifier.padding(start = 18.dp, bottom = 6.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Pill("Duplicates (${s.dups.size})", active = kind == 0) { kind = 0 }
-            Pill("Missing details (${s.missing.size})", active = kind == 1) { kind = 1 }
-            Pill("No length (${s.broken.size})", active = kind == 2) { kind = 2 }
+            Pill("Duplicates (${s.dups.size})", active = kind == 0, small = true) { kind = 0 }
+            Pill("Missing details (${s.missing.size})", active = kind == 1, small = true) { kind = 1 }
+            Pill("No length (${s.broken.size})", active = kind == 2, small = true) { kind = 2 }
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
             when (kind) {

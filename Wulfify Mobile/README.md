@@ -243,3 +243,19 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
 - Song changes animate (0.3 s, same as the desktop app): covers cross-fade once the next cover has loaded
   (no more empty square), titles and artists slide up and fade, the lyrics cross-fade and the queue
   slides up as the song that started leaves it.
+
+## 0.7.0
+
+- Playback errors (Engine.onTrouble): the same song is tried again at the same place (three times for a
+  network error). If the server stays away, a downloaded song plays or playback stops on this song, paused.
+  Broken songs are skipped at most twice in a row. Before, one failed stream after a long pause ran through
+  the whole list.
+- Widget: state changes are passed on from the start of the process (WulfifyApp.deliverStateChanges), so it
+  follows playback started from the widget itself. It is also redrawn when the screen comes on, when the app
+  is left, once a minute while playing, and every half hour by Android.
+- Removing downloads takes the songs out of a running "Download all"; removing a list stops it.
+- Your own lyrics (OwnLyrics.kt): load a .lrc / .txt file or paste, from the gear on the lyrics page. Shared
+  with the desktop app through Jellyfin.
+- Settings: a list of sections, each a page of cards.
+- Smaller buttons (Pill): the text's line height is set, so the padding is what you see. Filters and tabs use
+  small = true.

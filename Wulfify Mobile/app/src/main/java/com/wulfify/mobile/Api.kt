@@ -221,14 +221,17 @@ object JF {
     // A device's plays for one year (Your Wrapped across devices, see PlaySync.kt).
     private fun playsId(dev: String, year: Int) = "wulfify-plays-" + dev.filter { it.isLetterOrDigit() || it == '-' || it == '_' } + "-" + year
 
-    fun getPlays(s: Server, dev: String, year: Int): String {
-        val id = playsId(dev, year)
+    fun getPlays(s: Server, dev: String, year: Int): String = getText(s, playsId(dev, year))
+
+    fun putPlays(s: Server, dev: String, year: Int, body: String) = putText(s, playsId(dev, year), body)
+
+    // One text in a preferences record of its own.
+    fun getText(s: Server, id: String): String {
         val doc = JSONObject(raw(s, "GET", "/DisplayPreferences/$id", listOf("userId" to s.userId, "client" to "wulfify")))
         return doc.optJSONObject("CustomPrefs")?.optString("p") ?: ""
     }
 
-    fun putPlays(s: Server, dev: String, year: Int, body: String) {
-        val id = playsId(dev, year)
+    fun putText(s: Server, id: String, body: String) {
         val doc = JSONObject().put("Id", id).put("Client", "wulfify").put("CustomPrefs", JSONObject().put("p", body))
         raw(s, "POST", "/DisplayPreferences/$id", listOf("userId" to s.userId, "client" to "wulfify"), body = doc.toString())
     }
@@ -431,6 +434,7 @@ object PlaylistSync {
         class Delete(val server: String, val remoteId: String) : Op()
         class Fav(val key: String, val on: Boolean) : Op()
         class Offset(val key: String, val v: Double) : Op()
+        class OwnLyric(val key: String) : Op()
     }
 
     private val queue = Channel<Op>(Channel.UNLIMITED)
@@ -456,7 +460,7 @@ object PlaylistSync {
                     try {
                         run(o)
                         if (o !is Op.Fav || o.key.startsWith("jf:")) {
-                            Store.firstJellyfin()?.let { sv -> runCatching { JF.pingOthers(sv, if (o is Op.Fav) "favs" else if (o is Op.Offset) "offsets" else "playlists") } }
+                            Store.firstJellyfin()?.let { sv -> runCatching { JF.pingOthers(sv, if (o is Op.Fav) "favs" else if (o is Op.Offset || o is Op.OwnLyric) "offsets" else "playlists") } }
                         }
                     } catch (e: Exception) { Engine.toast("Playlist sync failed: ${e.message?.take(80)}") }
                     busy--
@@ -512,6 +516,7 @@ object PlaylistSync {
                 val s = Store.firstJellyfin() ?: return
                 JF.setOffset(s, op.key, op.v)
             }
+            is Op.OwnLyric -> OwnLyrics.push(Store.firstJellyfin() ?: return, op.key)
             is Op.Fav -> {
                 val s = Store.firstJellyfin() ?: return
                 if (op.key.startsWith("jf:${s.id}:")) JF.setFavorite(s, op.key.substringAfter("jf:${s.id}:"), op.on)
@@ -613,6 +618,7 @@ object PlaylistSync {
     fun syncDiscord(s: Server) {
         val prefs = runCatching { JF.sharedPrefs(s) }.getOrNull() ?: return
         runCatching { PlaySync.run(s, prefs) }
+        runCatching { OwnLyrics.run(s, prefs) }
         prefs.optString("pl|order").takeIf { it.isNotEmpty() }?.let { o -> Store.scope.launch { Store.applyPlaylistOrder(o) } }
         val pcId = prefs.optString("dc|client").trim()
         val pcKey = prefs.optString("dc|imgbb").trim()
@@ -744,6 +750,8 @@ object Downloads {
     var active by mutableStateOf(setOf<String>())
     // Raised by "Stop downloading": queued songs are dropped and running ones stop reading.
     @Volatile private var gen = 0
+    // Songs removed while they were still waiting in a running "Download all".
+    private val dropped = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private fun onMain(f: () -> Unit) { Store.scope.launch { f() } }
 
@@ -755,7 +763,7 @@ object Downloads {
         val todo = tracks.filter { it.isRemote && (again || it.key !in Store.downloaded) && it.key !in busy }
         if (todo.isEmpty()) return
         val myGen = gen
-        todo.forEach { busy.add(it.key) }
+        todo.forEach { busy.add(it.key); dropped.remove(it.key) }
         active = active + todo.map { it.key }
         Engine.toast("Downloading ${todo.size} track(s) for offline use...")
         Store.scope.launch(Dispatchers.IO) {
@@ -763,9 +771,15 @@ object Downloads {
             var fail = 0
             for (t in todo) {
                 if (gen != myGen) break
+                // Its download was removed while it waited here: not wanted any more.
+                if (dropped.remove(t.key)) continue
                 val good = runCatching { downloadOne(t, myGen) }.getOrDefault(false)
                 busy.remove(t.key)
-                if (gen != myGen) break
+                if (gen != myGen || dropped.remove(t.key)) {
+                    // Finished just as it was stopped or removed: don't leave the file behind.
+                    if (good && !again) runCatching { file(t)?.delete() }
+                    if (gen != myGen) break else continue
+                }
                 if (good) coverFile(t)?.let { f ->
                     if (!f.exists() && runCatching { saveCover(t, f) }.getOrDefault(false)) covers = covers + f.path
                 }
@@ -781,12 +795,13 @@ object Downloads {
     }
 
     // Stops every download: the ones waiting are dropped, the one in progress is cut off and its part file removed.
-    fun stopAll() {
+    fun stopAll(quiet: Boolean = false) {
         val n = active.size
         gen++
         busy.clear()
+        dropped.clear()
         active = emptySet()
-        if (n > 0) Engine.toast("Stopped downloading ($n cancelled)")
+        if (n > 0 && !quiet) Engine.toast("Stopped downloading ($n cancelled)")
     }
 
     private fun fetch(url: String, dest: File, ogg: Boolean, myGen: Int): Boolean {
@@ -848,13 +863,20 @@ object Downloads {
         return fetch(Sub.streamUrl(s, t.itemId), dest, false, myGen)
     }
 
+    // Removing downloads also takes those songs out of a "Download all" that is still running. Before, the
+    // rest of it carried on, so the songs came straight back until "Stop downloading" was pressed. Removing
+    // everything (or a whole list) stops the running download altogether.
     fun remove(tracks: List<Track>) {
+        val keys = tracks.map { it.key }.toHashSet()
+        val stopped = active.isNotEmpty() && (tracks.size > 1 || Store.downloaded.all { it in keys })
+        if (stopped) stopAll(quiet = true)
+        else keys.filter { it in active }.forEach { k -> dropped.add(k); busy.remove(k); active = active - k }
         var n = 0
         for (t in tracks) {
             val f = file(t) ?: continue
             if (f.exists() && f.delete()) n++
-            Store.downloaded = Store.downloaded - t.key
         }
-        if (n > 0) Engine.toast("Removed $n download(s)")
+        Store.downloaded = Store.downloaded - keys
+        if (n > 0) Engine.toast(if (stopped) "Removed $n download(s) and stopped downloading" else "Removed $n download(s)")
     }
 }

@@ -320,7 +320,7 @@ fun TrackListPage(
             }
         }
         item {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 sortNames.forEachIndexed { i, n ->
                     Pill(n, if (sortCol == i) (if (asc) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward) else null, active = sortCol == i, small = true) {
                         if (sortCol == i) asc = !asc else { sortCol = i; asc = true }

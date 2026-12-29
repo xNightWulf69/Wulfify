@@ -426,6 +426,9 @@ object Lyrics {
         }
     }
 
+    fun dropFromMemory(t: Track) { synchronized(cache) { cache.remove(t.key) } }
+    fun clearMemory() { synchronized(cache) { cache.clear() } }
+
     // Retry: forget what is saved and look again.
     fun forget(t: Track) {
         cache.remove(t.key)
@@ -460,6 +463,8 @@ object Lyrics {
 
     suspend fun get(t: Track): LyricsState = withContext(Dispatchers.IO) {
         synchronized(cache) { cache[t.key] }?.let { return@withContext it }
+        // Lyrics you added yourself come first.
+        OwnLyrics.stateFor(t)?.let { own -> synchronized(cache) { cache[t.key] = own }; return@withContext own }
         readDisk(t)?.let { d -> synchronized(cache) { cache[t.key] = d }; return@withContext d }
         val (ne, kg, lr) = coroutineScope {
             val a = async { runCatching { netease(t) } }

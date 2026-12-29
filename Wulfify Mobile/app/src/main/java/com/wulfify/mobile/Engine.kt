@@ -145,33 +145,71 @@ object Engine {
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_ENDED && !following) onEnded()
-            if (state == Player.STATE_READY) retriedKey = null
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (!following) { isPlaying = playWhenReady; syncReport(true) } }
-        override fun onPlayerError(error: PlaybackException) {
-            // Pressing play after a pause: the connection to the server may have gone stale. Load the same
-            // song again at the same place once before treating it as unplayable.
-            val c0 = current
-            if (c0 != null && System.currentTimeMillis() - resumeAt < 15000 && retriedKey != c0.key) {
-                retriedKey = c0.key
-                resumeAt = 0L
-                Store.scope.launch {
-                    delay(400)
-                    if (current?.key == c0.key && !following) startTrack(c0, if (posShown > 1.0) posShown else 0.0, true)
-                }
+        override fun onPlayerError(error: PlaybackException) { onTrouble(error) }
+    }
+
+    // A song that can't be played. It used to be skipped after a moment, and when the cause was the
+    // connection (a long pause, the phone just waking up, music just moved here from the PC) the next song
+    // failed the same way, and the next: the player ran through the list without playing anything.
+    // Now the same song is tried again at the same place. Only then:
+    //  - server can't be reached: go on with a downloaded song if there is one, otherwise stop here, paused,
+    //    so Play carries on with this song later;
+    //  - broken song: skip it, but never more than twice in a row.
+    private var tries = 0
+    private var triesKey: String? = null
+    private var skipRun = 0
+    private var goodMs = 0L
+
+    private fun onTrouble(error: PlaybackException) {
+        val c = current ?: return
+        if (following) return
+        val pos = if (posShown > 1.0 && (c.dur <= 0 || posShown < c.dur - 2.0)) posShown else 0.0
+        val network = error.errorCode in 2000..2999 && c.isRemote && c.key !in Store.downloaded
+        if (triesKey != c.key) { triesKey = c.key; tries = 0 }
+        goodMs = 0L
+        if (tries < (if (network) 3 else 1)) {
+            tries++
+            val wait = if (network) 600L * tries else 300L
+            val failed = player
+            Store.scope.launch {
+                delay(wait)
+                // Paused, skipped or moved to another device in the meantime: leave it.
+                if (following || current?.key != c.key || player !== failed || !player.playWhenReady || player.playerError == null) return@launch
+                startTrack(c, pos, true)
+            }
+            return
+        }
+        if (network) {
+            serverDown = true
+            if (nextPlayableOffline()) {
+                toast("Server can't be reached: playing downloaded songs only")
+                next(true, keepOffline = true)
                 return
             }
-            // A network error on a song that isn't downloaded means the server can't be reached: from now
-            // on Next and auto-play skip to downloaded songs instead of trying (and waiting on) each one.
-            val c = current
-            if (error.errorCode in 2000..2999 && c != null && c.isRemote && c.key !in Store.downloaded) {
-                if (!serverDown) toast("Server can't be reached: playing downloaded songs only")
-                serverDown = true
-            } else toast("Cannot play this track: ${error.errorCodeName}")
-            isPlaying = false
-            Store.scope.launch { delay(1200); if (!following && hasNext()) next(true) }
+            stopOn(c, pos, "Server can't be reached. Press play to try again.")
+            return
         }
+        skipRun++
+        if (skipRun <= 2 && hasNext()) { toast("Skipped a song that can't be played: ${c.title}"); next(true); return }
+        stopOn(c, pos, "Cannot play this song: ${error.errorCodeName}")
     }
+
+    // Stays on this song, paused at this place.
+    private fun stopOn(c: Track, pos: Double, why: String) {
+        skipRun = 0
+        tries = 0
+        dropTail()
+        player.playWhenReady = false
+        isPlaying = false
+        if (current?.key == c.key) posShown = pos
+        toast(why)
+        syncReport(true)
+    }
+
+    private fun nextPlayableOffline(): Boolean =
+        upNext.any { playableOffline(it) } || order.drop(idx + 1).any { playableOffline(it) }
 
     fun init(a: Application) {
         app = a
@@ -358,8 +396,14 @@ object Engine {
                 if (f != null && !held("seek")) smoothFollow(f)
             } else {
                 if (current != null) {
-                    posShown = player.currentPosition / 1000.0
+                    // After an error the player can fall back to 0: the place reached is kept for the retry.
+                    if (player.playerError == null) posShown = player.currentPosition / 1000.0
                     lastPos = posShown
+                    // Eight seconds of real playing: the trouble is over.
+                    if (player.playWhenReady && player.playbackState == Player.STATE_READY) {
+                        goodMs += 200
+                        if (goodMs >= 8000) { tries = 0; skipRun = 0 }
+                    }
                     val d = if (player.duration > 0) player.duration / 1000.0 else (current?.dur ?: 0.0)
                     duration = d
                     countListen()
@@ -504,9 +548,6 @@ object Engine {
 
     // The song loaded in this phone's player (current can show another device's song while following).
     private var loadedKey: String? = null
-    // When play was last pressed after a pause, and the song already retried after an error then.
-    private var resumeAt = 0L
-    private var retriedKey: String? = null
 
     // The song being listened to now, for Your Wrapped. Only time actually played counts.
     private var listen: Stats.Listen? = null
@@ -525,6 +566,7 @@ object Engine {
     }
 
     private fun startTrack(t: Track, pos: Double = 0.0, play: Boolean = true) {
+        goodMs = 0L
         val uri = Media.streamUri(t)
         if (uri == null) { toast("Track is not available"); return }
         finishListen()
@@ -738,13 +780,13 @@ object Engine {
         startTrack(t)
     }
 
-    fun next(auto: Boolean = false) {
+    fun next(auto: Boolean = false, keepOffline: Boolean = false) {
         if (following) {
             followed?.let { Sync.control(it.sessionId, Action.Next) }
             hold("pause")
             return
         }
-        if (Sync.connected) serverDown = false
+        if (Sync.connected && !keepOffline) serverDown = false
         var n: Track? = if (upNext.isNotEmpty()) upNext.removeAt(0) else if (idx + 1 < order.size) { idx += 1; order[idx] } else null
         // Offline: skip songs that can't play without the server.
         while (serverDown && n != null && !playableOffline(n)) {
@@ -817,11 +859,11 @@ object Engine {
         // used to fail and the error skipped to the next song. Now the same song is loaded again and carries
         // on from where it was paused.
         if (play && c != null && (player.playbackState == Player.STATE_IDLE || player.playerError != null)) {
-            resumeAt = System.currentTimeMillis()
+            tries = 0
             startTrack(c, if (posShown > 1.0 && (c.dur <= 0 || posShown < c.dur - 2.0)) posShown else 0.0, true)
             return
         }
-        if (play) { ensureService(); resumeAt = System.currentTimeMillis() } else dropTail()
+        if (play) { ensureService(); tries = 0 } else dropTail()
         player.playWhenReady = play
         isPlaying = play
         syncReport(true)
