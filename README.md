@@ -42,6 +42,7 @@ stopped listening stay in sync between your PC and your phone.
 - MP3, FLAC, M4A/AAC, ALAC, OGG Vorbis, WAV and more
 - Your PC files and your Jellyfin / Navidrome library in one list
 - Liked songs and playlists sync with Jellyfin both ways; new, removed and edited server songs appear by themselves
+- Leave things out of a search with `--`: `love --Taylor Swift` finds "love" but nothing by her
 
 **Playback**
 - Crossfade, skip silence and the same loudness for every song
@@ -49,21 +50,26 @@ stopped listening stay in sync between your PC and your phone.
 - Previous puts the song you left at the top of the queue, so Next goes back to it
 - Output device picker; SteelSeries GG users can switch the device behind a Sonar channel
 
+**Add music**
+- Search YouTube and YouTube Music and save clean audio files with cover art and details (uses yt-dlp and ffmpeg, downloaded for you the first time)
+- Import a Spotify playlist from its link or a CSV export: Wulfify compares it with your library and finds the songs you're missing on YouTube. You approve them, and check their details before they join your library
+- Downloads carry on where they were after a restart or a lost connection
+- Downloads the songs you pick on your phone, even from the tray
+
 **Lyrics**
 - Synced, word-by-word lyrics found automatically and saved for offline use
 - Click a line to jump there; timing offset per song, synced to every device
+- Add your own from a `.lrc` or `.txt` file, or paste them; shared with your other devices through Jellyfin
 
 **The island**
-- A small now-playing pill at the top of the screen, over other windows and (optionally) borderless or fullscreen games
+- A small now-playing pill over your other windows and (optionally) borderless or fullscreen games
+- Top or bottom of the screen, as far left or right as you like. At the bottom it can stand on the taskbar or sit inside it
 - Show or hide it with a hotkey (Ctrl+Alt+H by default)
 
 **Home, Wrapped and library health**
 - Home with Albums, Artists, Downloaded, Your Wrapped and Library health tiles, plus Recently played
-- Your Wrapped for this month, any year or all time: top songs, artists and albums, minutes, plays, listening by hour and month, your biggest day and new artists
+- Your Wrapped for this month, any year or all time: top songs, artists and albums, minutes, plays, listening by hour and month, your biggest day and new artists. It counts what you play on your PC and your phone
 - Library health finds duplicates (and suggests which copy to keep), songs with missing details and songs that won't play
-
-**Tools**
-- Search YouTube and YouTube Music and save clean audio files with cover art (uses yt-dlp, downloaded for you the first time)
 - Tag editor for local and Jellyfin songs
 
 **Windows and Discord**
@@ -77,17 +83,31 @@ stopped listening stay in sync between your PC and your phone.
 
 ## Wulfify for Android
 
-- Your Jellyfin or Navidrome library on your phone, with the same likes, playlists and lyrics offsets as your PC
+**Library and playback**
+- Your Jellyfin or Navidrome library on your phone, plus the music saved on it
+- The same likes, playlists, lyrics and Wrapped as on your PC, through Jellyfin
 - Control what's playing on your PC, or take playback over onto the phone
-- **Offline downloads**: songs up to 160 kbps are saved as the original file; bigger ones as a small 128 kbps Opus copy. Covers and lyrics are saved with them
-- Plays downloaded songs with no server, and skips songs that need one while you're offline
-- Real crossfade between songs, the same as on the PC
-- Search in every playlist, album and artist
+- Real crossfade between songs, the same as on the PC, and skip silence
+- Search everywhere, or inside any playlist, album or artist, with the same `--` to leave things out
 - Volume works like Spotify: the slider is your phone's media volume
+
+**Add music from your phone**
+- Search YouTube or bring in a Spotify playlist, check the details, and Wulfify on your PC downloads the songs into your library
+- Works from anywhere you can reach your Jellyfin server. If your PC is off, the songs wait until it's on
+
+**Offline downloads**
+- Songs up to 160 kbps are saved as the original file; bigger ones as a small 128 kbps Opus copy. Covers and lyrics are saved with them
+- Plays downloaded songs with no server, and skips songs that need one while you're offline
+
+**Widget, lock screen and Discord**
 - **Home screen widget**: cover, song, tap-to-seek progress bar, and shuffle / previous / play / next / repeat. Resizes from 2x1 to 5x2, with your own colours
-- **Discord status** through the Discord app on your phone, using the settings from your PC
-- Home, Your Wrapped and Library health, just like on your PC
 - Notification, lock screen and Samsung Now Bar controls
+- **Discord status** through the Discord app on your phone, using the settings from your PC
+
+**The rest**
+- Home, Your Wrapped and Library health, just like on your PC
+- Your own lyrics from a file or pasted
+- Change the colours, background and pictures
 
 ## Install
 
@@ -107,7 +127,7 @@ The repository has one folder per app:
 | Folder | App | Language |
 |---|---|---|
 | `Wulfify` | Windows | Rust |
-| `Wulfify Android` | Android | Kotlin (plus an optional C++ bridge for Discord) |
+| `Wulfify Mobile` | Android | Kotlin (plus an optional C++ bridge for Discord) |
 
 ### Windows (`Wulfify`)
 
@@ -125,13 +145,13 @@ cargo build --release
 The finished program is `target\release\Wulfify.exe`. It's a single file: copy it anywhere and run it.
 The first release build takes a few minutes because of full link-time optimisation; later builds are faster.
 
-### Android (`Wulfify Android`)
+### Android (`Wulfify Mobile`)
 
 You need:
 - [Android Studio](https://developer.android.com/studio) (it includes the Android SDK and a suitable JDK)
 
 **With Android Studio:**
-1. **File > Open** and choose the `Wulfify Android` folder.
+1. **File > Open** and choose the `Wulfify Mobile` folder.
 2. Let it sync. The project uses the Gradle wrapper, so the right Gradle version (8.14.3) is downloaded
    for you. If it asks, use **Settings > Build, Execution, Deployment > Build Tools > Gradle >
    Distribution: Wrapper**.
@@ -140,7 +160,7 @@ You need:
 **From the command line** (JDK 17 or newer on your PATH, and the Android SDK installed):
 
 ```powershell
-cd "Wulfify\Wulfify Android"
+cd "Wulfify\Wulfify Mobile"
 .\gradlew.bat assembleRelease
 ```
 
@@ -154,14 +174,23 @@ the Discord setting just says the SDK is missing. To add it:
 1. On [discord.com/developers](https://discord.com/developers/applications), open (or create) your
    application, turn on the **Discord Social SDK** and download the SDK for C++ (version 1.10 or newer)
    from its **Downloads** page.
-2. Copy `discord_partner_sdk.aar` into `Wulfify Android/app/libs`.
+2. Copy `discord_partner_sdk.aar` into `Wulfify Mobile/app/libs`.
 3. Build as above. Android Studio may offer to install the **NDK** and **CMake** the first time; accept.
 
 ## Your data
 
-Your library, playlists, play history and settings are stored on your own devices. Nothing is sent
-anywhere except to the servers you add yourself, the lyrics lookup, and Discord / ImgBB / Deezer (for
-covers) if you turn the Discord status on.
+Your library, playlists, play history and settings are stored on your own devices, and on your own Jellyfin
+server when you use one to keep them in sync. Nothing is sent to the developer.
+
+Wulfify looks some things up online, and only sends what each lookup needs:
+
+| For | Asks |
+|---|---|
+| Lyrics | LRCLIB, NetEase, KuGou and lyrics.ovh, with the song and artist |
+| Artist pictures | Deezer and TheAudioDB, with the artist's name |
+| Finding and downloading songs | YouTube, and SponsorBlock for the parts that aren't music |
+| Spotify playlists | Spotify's public page for the link you paste. No account needed |
+| Discord status, if you turn it on | Discord, Deezer and ImgBB (for covers) |
 
 ## Credits
 
