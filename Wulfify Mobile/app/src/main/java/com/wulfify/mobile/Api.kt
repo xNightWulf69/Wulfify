@@ -435,6 +435,8 @@ object PlaylistSync {
         class Fav(val key: String, val on: Boolean) : Op()
         class Offset(val key: String, val v: Double) : Op()
         class OwnLyric(val key: String) : Op()
+        // The covers this phone uploaded for the Discord status (CoverShare).
+        object Covers : Op()
     }
 
     private val queue = Channel<Op>(Channel.UNLIMITED)
@@ -460,9 +462,9 @@ object PlaylistSync {
                     try {
                         run(o)
                         if (o !is Op.Fav || o.key.startsWith("jf:")) {
-                            Store.firstJellyfin()?.let { sv -> runCatching { JF.pingOthers(sv, if (o is Op.Fav) "favs" else if (o is Op.Offset || o is Op.OwnLyric) "offsets" else "playlists") } }
+                            Store.firstJellyfin()?.let { sv -> runCatching { JF.pingOthers(sv, if (o is Op.Fav) "favs" else if (o is Op.Offset || o is Op.OwnLyric || o is Op.Covers) "offsets" else "playlists") } }
                         }
-                    } catch (e: Exception) { Engine.toast("Playlist sync failed: ${e.message?.take(80)}") }
+                    } catch (e: Exception) { if (o !is Op.Covers) Engine.toast("Playlist sync failed: ${e.message?.take(80)}") }
                     busy--
                 }
             }
@@ -516,6 +518,7 @@ object PlaylistSync {
                 val s = Store.firstJellyfin() ?: return
                 JF.setOffset(s, op.key, op.v)
             }
+            is Op.Covers -> CoverShare.push(Store.firstJellyfin() ?: return)
             is Op.OwnLyric -> OwnLyrics.push(Store.firstJellyfin() ?: return, op.key)
             is Op.Fav -> {
                 val s = Store.firstJellyfin() ?: return
@@ -619,13 +622,13 @@ object PlaylistSync {
         val prefs = runCatching { JF.sharedPrefs(s) }.getOrNull() ?: return
         runCatching { PlaySync.run(s, prefs) }
         runCatching { OwnLyrics.run(s, prefs) }
+        runCatching { CoverShare.run(s, prefs) }
         Requests.checkSoon()
         prefs.optString("pl|order").takeIf { it.isNotEmpty() }?.let { o -> Store.scope.launch { Store.applyPlaylistOrder(o) } }
         val pcId = prefs.optString("dc|client").trim()
-        val pcKey = prefs.optString("dc|imgbb").trim()
+        val pcKey = if (prefs.has("dc|imgbb")) prefs.optString("dc|imgbb").trim() else null
         Store.scope.launch {
-            DiscordPresence.pcAppId = pcId
-            DiscordPresence.pcImgbb = pcKey
+            DiscordPresence.fromPc(pcId, pcKey)
         }
     }
 }

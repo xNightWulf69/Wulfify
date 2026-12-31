@@ -16,7 +16,7 @@ class DiscordCovers(
     private val file: () -> File, private val scope: CoroutineScope, private val now: () -> Long = System::currentTimeMillis,
     private val onFound: () -> Unit,
 ) {
-    // `keep`: worth remembering. A stand-in from Deezer is not when your own cover failed to upload.
+    // `keep`: worth remembering after a restart.
     class Found(val url: String, val keep: Boolean)
 
     private val known = HashMap<String, String>()
@@ -36,11 +36,19 @@ class DiscordCovers(
     // Is it being looked for right now? Then it is worth waiting a moment for.
     fun coming(k: String) = k in busy
 
+    fun busy() = busy.isNotEmpty()
+
+    // Not known, not being looked for, and not waiting for its next try.
+    fun needs(k: String): Boolean {
+        if (get(k) != null || k in busy) return false
+        val f = failed[k] ?: return true
+        // After 4 seconds, 20 seconds, a minute, and then every five.
+        return now() - f.second >= when (f.first) { 1 -> 4_000L; 2 -> 20_000L; 3 -> 60_000L; else -> 300_000L }
+    }
+
     fun want(k: String, find: () -> Found?) {
-        if (get(k) != null || k in busy) return
+        if (!needs(k)) return
         val f = failed[k]
-        // After 15 seconds, a minute, and then every five.
-        if (f != null && now() - f.second < when (f.first) { 1 -> 15_000L; 2 -> 60_000L; else -> 300_000L }) return
         busy.add(k)
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { find() }.getOrNull() }

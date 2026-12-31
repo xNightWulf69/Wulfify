@@ -176,16 +176,30 @@ impl WulfifyApp {
                 })
         } else { None };
         let key = self.discord_imgbb.trim().to_string();
-        // Once per song: the next one, so its cover is ready when it starts.
+        // The next songs, so their covers are ready when they start.
         if let Some(now) = &p {
             if self.playing && self.discord.wants_next(&format!("{}|{}", now.title, now.artist)) {
-                let next = self.peek_next().and_then(|i| self.library.tracks.get(i)).map(|t| discord::Presence {
+                let next = self.peek_ahead(discord::AHEAD).into_iter().filter_map(|i| self.library.tracks.get(i)).map(|t| discord::Presence {
                     title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(), start_ms: 0, end_ms: 0, cover: t.cover_path.clone(), spotify: false,
-                });
-                if let Some(n) = next { self.discord.next(n); }
+                }).collect();
+                self.discord.next(next);
+                // Covers uploaded since the last time go on to the phone, through the server.
+                if self.has_jellyfin() && crate::covershare::take_fresh() {
+                    self.push_pl(server::PlaylistOp::PushCovers { dev: crate::remote::machine_id() });
+                }
             }
         }
         self.discord.update(&client, &key, p);
+    }
+
+    // The covers other devices uploaded for the Discord status, and this PC's for them (covershare.rs).
+    pub(crate) fn sync_covers(&mut self, shared: &server::SharedDiscord) {
+        let me = crate::remote::machine_id();
+        let (send, get) = crate::covershare::compare(&shared.covers, &me);
+        for (dev, at) in get { self.push_pl(server::PlaylistOp::PullCovers { dev, at }); }
+        if send { self.push_pl(server::PlaylistOp::PushCovers { dev: me }); }
+        // The ID and key for the phone went missing on the server (a new one, say): they are sent again.
+        if !shared.client || (!shared.imgbb && !self.discord_imgbb.trim().is_empty()) { self.dc_shared = (String::new(), String::new()); }
     }
 
     // Settings > Discord
@@ -201,10 +215,12 @@ impl WulfifyApp {
             });
             cards::note(ui, "To get one: open discord.com/developers/applications, press New Application and name it Wulfify. Copy the Application ID from General Information. \
                 You can add the Wulfify icon under App Icon. The Discord app has to be running on this PC, with Share my activity turned on.");
-            cards::row(ui, "ImgBB key (optional)", "Shows your own album covers. Without it, covers come from Deezer.", 230.0, |ui| {
+            cards::row(ui, "ImgBB key (optional)", "Your own album covers. Without it they come from Deezer.", 230.0, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.discord_imgbb).desired_width(204.0).password(true));
             });
-            cards::note(ui, "Discord can only show pictures from the internet, so each cover is shrunk and uploaded to ImgBB once. Nothing else is uploaded. For a free key, sign up at imgbb.com, then open api.imgbb.com.");
+            cards::note(ui, "Discord can only show pictures from the internet, so each cover is shrunk and uploaded to ImgBB once, and your phone uses the same ones. Nothing else is uploaded. For a free key, sign up at imgbb.com, then open api.imgbb.com.");
+            let now = self.discord.cover_note();
+            if self.discord_on && !now.is_empty() { cards::note(ui, &now); }
         });
     }
 

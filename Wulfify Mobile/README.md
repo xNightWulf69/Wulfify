@@ -244,6 +244,16 @@ Uses the same Jellyfin Sessions protocol as the desktop app, so the phone and th
   (no more empty square), titles and artists slide up and fade, the lyrics cross-fade and the queue
   slides up as the song that started leaves it.
 
+## 0.7.2
+
+- Discord covers: a status with a cover is sent again after 10 and 40 seconds, because Discord shows the logo when it
+  fails to fetch the picture and never says so; the status isn't cleared for the moment between two songs; Deezer is
+  only asked when there is no ImgBB key, and then loosely too (DeezerCover.kt); the PC's application ID and ImgBB key are kept on the phone; Settings >
+  Discord says where the cover came from or why there is none. Covers are made ready for the next 10 songs instead of
+  2, slowly, and uploads stop for a while when ImgBB says its limit is reached (UploadPace.kt).
+- Discord covers are shared with the PC through Jellyfin, so each is uploaded once by either (CoverShare.kt, and
+  covershare.rs on the PC). Everything is kept on the phone too and works without the server.
+
 ## 0.7.1
 
 - Discord covers (DiscordCovers.kt): addresses are kept in discord_covers.json, so a cover is uploaded once instead

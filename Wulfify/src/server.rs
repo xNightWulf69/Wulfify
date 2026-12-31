@@ -511,7 +511,7 @@ pub enum PlaylistMsg {
     Remote { server_id: String, playlists: Vec<RemotePlaylist> },
     Favorites { server_id: String, ids: Vec<String> },
     // Lyric offsets (and dc|phone), plus the shared playlist order ("pl|order": time, then one key per line).
-    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)>, lyr: HashMap<String, i64>, phones: Vec<(String, i64)> },
+    Offsets { map: HashMap<String, f64>, order: Option<String>, devs: Vec<(String, String)>, lyr: HashMap<String, i64>, phones: Vec<(String, i64)>, dc: SharedDiscord },
     // Songs picked on a phone (phone.rs): whether this PC may download them (None = no answer), and a list.
     PhoneHost { ok: Option<bool>, other: String },
     Phone { dev: String, at: i64, body: String },
@@ -544,6 +544,9 @@ pub enum PlaylistOp {
     // Lyrics added by hand (ownlyrics.rs).
     PushLyrics { key: String, at: i64, body: String },
     PullLyrics { key: String, at: i64 },
+    // Covers uploaded for the Discord status (covershare.rs).
+    PushCovers { dev: String },
+    PullCovers { dev: String, at: String },
     // phone.rs
     PhoneStatus { me: String, name: String, songs: Value },
     PullPhone { dev: String, at: i64 },
@@ -765,7 +768,12 @@ fn jf_offsets_doc(s: &mut Server) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-type Shared = (HashMap<String, f64>, Option<String>, Vec<(String, String)>, HashMap<String, i64>, Vec<(String, i64)>);
+// What the other devices put in the shared preferences for the Discord status: their lists of uploaded covers
+// (covershare.rs), and whether this PC's application ID and ImgBB key are there for the phone.
+#[derive(Default)]
+pub struct SharedDiscord { pub covers: HashMap<String, String>, pub client: bool, pub imgbb: bool }
+
+type Shared = (HashMap<String, f64>, Option<String>, Vec<(String, String)>, HashMap<String, i64>, Vec<(String, i64)>, SharedDiscord);
 
 fn jf_offsets(s: &mut Server) -> Result<Shared, String> {
     let doc = jf_offsets_doc(s)?;
@@ -787,7 +795,11 @@ fn jf_offsets(s: &mut Server) -> Result<Shared, String> {
     let phones = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(|m| {
         m.iter().filter_map(|(k, v)| Some((k.strip_prefix("dq|")?.to_string(), v.as_str()?.trim().parse().ok()?))).collect()
     }).unwrap_or_default();
-    Ok((out, order, devs, lyr, phones))
+    let dc = doc.get("CustomPrefs").and_then(|x| x.as_object()).map(|m| {
+        let there = |k: &str| m.get(k).and_then(|v| v.as_str()).map_or(false, |v| !v.is_empty());
+        SharedDiscord { covers: crate::covershare::listed(m), client: there("dc|client"), imgbb: there("dc|imgbb") }
+    }).unwrap_or_default();
+    Ok((out, order, devs, lyr, phones, dc))
 }
 
 fn jf_set_offset(s: &mut Server, key: &str, val: f64) -> Result<(), String> {
@@ -880,10 +892,10 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
             if let Ok(ids) = jf_favorites(s) {
                 let _ = tx.send(PlaylistMsg::Favorites { server_id: s.id.clone(), ids });
             }
-            if let Ok((map, order, devs, lyr, phones)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones }); }
+            if let Ok((map, order, devs, lyr, phones, dc)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones, dc }); }
         }
         PlaylistOp::PullOffsets => {
-            if let Ok((map, order, devs, lyr, phones)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones }); }
+            if let Ok((map, order, devs, lyr, phones, dc)) = jf_offsets(s) { let _ = tx.send(PlaylistMsg::Offsets { map, order, devs, lyr, phones, dc }); }
         }
         PlaylistOp::PushOffset { key, val } => { jf_set_offset(s, &key, val)?; }
         PlaylistOp::PushPref { key, val } => { jf_set_pref(s, &key, &val)?; }
@@ -898,6 +910,17 @@ fn run_playlist_op(s: &mut Server, op: PlaylistOp, created: &mut HashMap<String,
         PlaylistOp::PushLyrics { key, at, body } => {
             jf_put_text(s, &crate::ownlyrics::doc_id(&key), &body)?;
             jf_set_pref(s, &format!("ly|{key}"), &at.to_string())?;
+        }
+        // Sharing covers is never worth an error message: it is tried again the next time the server answers.
+        PlaylistOp::PushCovers { dev } => {
+            let id = crate::covershare::doc_id(&dev);
+            if let Ok(old) = jf_get_text(s, &id) {
+                let (text, index) = crate::covershare::own_with(&old);
+                if jf_put_text(s, &id, &text).is_ok() { let _ = jf_set_pref(s, &format!("cv|{dev}"), &index); }
+            }
+        }
+        PlaylistOp::PullCovers { dev, at } => {
+            if let Ok(text) = jf_get_text(s, &crate::covershare::doc_id(&dev)) { crate::covershare::set_other(&dev, &at, &text); }
         }
         PlaylistOp::PullLyrics { key, at } => {
             let body = jf_get_text(s, &crate::ownlyrics::doc_id(&key))?;
@@ -1023,8 +1046,8 @@ pub fn spawn_playlist_worker(rx: Receiver<(Server, PlaylistOp)>, tx: Sender<Play
                 continue;
             }
             let kind = match &op {
-                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } | PlaylistOp::PullLyrics { .. } | PlaylistOp::PhoneStatus { .. } | PlaylistOp::PullPhone { .. } => None,
-                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } | PlaylistOp::PushLyrics { .. } => Some("offsets"),
+                PlaylistOp::Refresh | PlaylistOp::RefreshFavs | PlaylistOp::PullOffsets | PlaylistOp::PullPlays { .. } | PlaylistOp::PullLyrics { .. } | PlaylistOp::PullCovers { .. } | PlaylistOp::PhoneStatus { .. } | PlaylistOp::PullPhone { .. } => None,
+                PlaylistOp::PushOffset { .. } | PlaylistOp::PushPref { .. } | PlaylistOp::PushPlays { .. } | PlaylistOp::PushLyrics { .. } | PlaylistOp::PushCovers { .. } => Some("offsets"),
                 PlaylistOp::Fav { .. } => Some("favs"),
                 _ => Some("playlists"),
             };
