@@ -548,6 +548,7 @@ private fun DiscordTab() {
         if (DiscordPresence.status.isNotEmpty()) {
             Line()
             Text(DiscordPresence.status, color = TEXT, fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+            if (s.discord && DiscordPresence.coverNote.isNotEmpty()) Text(DiscordPresence.coverNote, color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             if (s.discord && DiscordPresence.answer.isNotEmpty()) Text(DiscordPresence.answer, color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             Spacer(Modifier.height(8.dp))
         }
@@ -557,17 +558,30 @@ private fun DiscordTab() {
         OutlinedTextField(
             s.discordAppId, { v -> Store.updateSettings { it.copy(discordAppId = v.filter { c -> c.isDigit() }) } }, m, singleLine = true,
             label = { Text("Application ID") },
-            placeholder = { Text(if (DiscordPresence.pcAppId.isNotBlank()) "From your PC: ${DiscordPresence.pcAppId}" else "e.g. 1234567890123456789") },
+            supportingText = {
+                Text(when {
+                    s.discordAppId.isNotBlank() -> "Using this ID"
+                    DiscordPresence.pcAppId.isNotBlank() -> "Using the ID from your PC: ${DiscordPresence.pcAppId}"
+                    else -> "No ID yet"
+                }, color = MUTED)
+            },
         )
         OutlinedTextField(
             s.discordImgbb, { v -> Store.updateSettings { it.copy(discordImgbb = v.trim()) } }, m, singleLine = true,
             label = { Text("ImgBB API key (optional)") },
-            placeholder = { Text(if (DiscordPresence.pcImgbb.isNotBlank()) "From your PC" else "For your own album covers") },
+            // Not a placeholder: that only shows after tapping the box, so an empty box said nothing.
+            supportingText = {
+                Text(when {
+                    s.discordImgbb.isNotBlank() -> "Using this key"
+                    DiscordPresence.pcImgbb.isNotBlank() -> "Using the key from your PC"
+                    else -> "No key yet, so covers come from Deezer"
+                }, color = MUTED)
+            },
             visualTransformation = PasswordVisualTransformation(),
         )
         Text(
-            "Leave these empty to use the ones from Wulfify on your PC (shared through your Jellyfin server). Covers come from " +
-                "Deezer unless an ImgBB key is set, then your own covers are uploaded once each.",
+            "Leave these empty to use the ones from Wulfify on your PC (shared through your Jellyfin server). With an ImgBB key " +
+                "your own covers are used, each uploaded once. Without one they come from Deezer, which doesn't have everything.",
             color = MUTED, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 6.dp, bottom = 8.dp),
         )
     }

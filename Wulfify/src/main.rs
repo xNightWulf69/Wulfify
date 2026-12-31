@@ -23,6 +23,7 @@ mod images;
 mod perf;
 mod stats;
 mod health;
+mod covershare;
 mod discord;
 mod sonar;
 mod songfade;
@@ -2937,7 +2938,7 @@ impl WulfifyApp {
 
     fn push_pl(&mut self, op: server::PlaylistOp) {
         // While local changes are on their way to the server, a refreshed list must not overwrite them.
-        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. } | server::PlaylistOp::PushLyrics { .. } | server::PlaylistOp::PullLyrics { .. } | server::PlaylistOp::PhoneStatus { .. } | server::PlaylistOp::PullPhone { .. }) {
+        if !matches!(op, server::PlaylistOp::Refresh | server::PlaylistOp::RefreshFavs | server::PlaylistOp::PullOffsets | server::PlaylistOp::PushOffset { .. } | server::PlaylistOp::PushPref { .. } | server::PlaylistOp::PushPlays { .. } | server::PlaylistOp::PullPlays { .. } | server::PlaylistOp::PushLyrics { .. } | server::PlaylistOp::PullLyrics { .. } | server::PlaylistOp::PushCovers { .. } | server::PlaylistOp::PullCovers { .. } | server::PlaylistOp::PhoneStatus { .. } | server::PlaylistOp::PullPhone { .. }) {
             self.pl_hold_until = Instant::now() + Duration::from_secs(8);
         }
         if let Some(s) = self.servers.iter().find(|s| s.kind == server::Kind::Jellyfin).cloned() {
@@ -3049,7 +3050,8 @@ impl WulfifyApp {
                 }
                 server::PlaylistMsg::PhoneHost { ok, other } => self.on_phone_host(ok, other),
                 server::PlaylistMsg::Phone { dev, at, body } => self.on_phone_songs(dev, at, body),
-                server::PlaylistMsg::Offsets { mut map, order, devs, lyr, phones } => {
+                server::PlaylistMsg::Offsets { mut map, order, devs, lyr, phones, dc: shared } => {
+                    self.sync_covers(&shared);
                     self.on_phone_lists(phones);
                     self.sync_plays(&devs);
                     let (push, pull) = ownlyrics::compare(&lyr);
@@ -3277,6 +3279,23 @@ impl WulfifyApp {
         };
         let path = self.context[next_pos].clone();
         self.index_of(&path)
+    }
+
+    // The next `n` tracks, without changing any queue state.
+    pub(crate) fn peek_ahead(&mut self, n: usize) -> Vec<usize> {
+        // This also fills the shuffled list when it is empty.
+        let Some(first) = self.peek_next() else { return Vec::new() };
+        let cur = self.current.and_then(|i| self.library.tracks.get(i)).map(|t| t.path.clone());
+        let mut paths: Vec<PathBuf> = self.queue.iter().take(n).cloned().collect();
+        if self.shuffle {
+            paths.extend(self.shuffle_q.iter().take(n).cloned());
+        } else {
+            let start = cur.and_then(|c| self.context.iter().position(|p| *p == c)).map_or(0, |p| p + 1);
+            paths.extend(self.context.iter().skip(start).take(n).cloned());
+        }
+        let mut out: Vec<usize> = paths.iter().take(n).filter_map(|p| self.index_of(p)).collect();
+        if out.is_empty() { out.push(first); }
+        out
     }
 
     // Downloads (or reads) the next track and analyses it ahead of time.

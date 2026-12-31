@@ -393,6 +393,17 @@ the gear menu at the top right of the lyrics page.
   target\, can be deleted at any time. (target\release\build\...\out only holds the exe icon and file
   details made while building; nothing runs from it.)
 
+### 0.7.2
+
+- Discord covers are shared with the phone (covershare.rs, CoverShare.kt there), so each is uploaded to ImgBB once by
+  either. Both keep everything on disk in shared_covers.json and work without the server; on Jellyfin each device
+  writes its own list (wulfify-cov-<device>, named in the shared preferences as cv|<device>) and fetches the others'.
+  Covers are recognised by album name and a fingerprint of 4 x 4 colours, as the files differ between devices.
+- With an ImgBB key Deezer is never used. Covers are made ready for the next 10 songs, slowly, and uploads stop for a
+  while when ImgBB says its limit is reached (Pace in discord.rs). Settings > Discord says how the current cover went.
+- The status waits up to 10 seconds for its cover, is sent again after 10 and 40 seconds, and stays between two songs.
+- The application ID and ImgBB key are sent to the server again when they are missing there.
+
 ### 0.7.1
 
 - Discord covers (discord.rs): found in the background and the next song's ahead of time; the status is sent again when
